@@ -234,9 +234,11 @@ def test_gpu_terrain_endpoints_and_package(tmp_path):
     from dem_renderer.scene_manager import SceneManager
     from dem_renderer.io_format import SceneBundle, save_scene
 
-    # 1. Test GPUTerrainPackage serialization methods
+    # 1. Test GPUTerrainPackage serialization methods and orientation
     h_arr = np.linspace(100.0, 3000.0, 100, dtype=np.float32).reshape(10, 10)
-    t_arr = np.full((10, 10, 3), 128, dtype=np.uint8)
+    t_arr = np.zeros((10, 10, 3), dtype=np.uint8)
+    t_arr[0, :, 0] = 255   # iy = 0 (South): Red
+    t_arr[-1, :, 1] = 255  # iy = 9 (North): Green
     pkg = GPUTerrainPackage(
         scene_id="test_gpu", lat0=23.5, lon0=121.0, alt0=1000.0, cam_z_enu=1000.0,
         x0=-5000.0, y0=-5000.0, x1=5000.0, y1=5000.0, z_min=100.0, z_max=3000.0,
@@ -247,6 +249,12 @@ def test_gpu_terrain_endpoints_and_package(tmp_path):
     assert len(h_bytes) == 10 * 10 * 4
     jpeg_bytes = pkg.texture_jpeg_bytes()
     assert jpeg_bytes[:3] == b"\xff\xd8\xff"
+    # Verify North-up JPEG orientation: Scanline 0 is North (Green-dominant), scanline -1 is South (Red-dominant)
+    import io
+    from PIL import Image
+    dec_im = np.array(Image.open(io.BytesIO(jpeg_bytes)))
+    assert dec_im[0, 5, 1] > dec_im[0, 5, 0]    # Top of JPEG is North
+    assert dec_im[-1, 5, 0] > dec_im[-1, 5, 1]  # Bottom of JPEG is South
     meta = pkg.metadata_dict()
     assert meta["bounds"]["nx"] == 10 and meta["bounds"]["ny"] == 10
 

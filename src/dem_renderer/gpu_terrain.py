@@ -45,8 +45,17 @@ class GPUTerrainPackage:
         return f32.tobytes()
 
     def texture_jpeg_bytes(self, quality: int = 85) -> bytes:
-        """Encode texture to optimized JPEG bytes for fast browser transmission."""
-        im = Image.fromarray(self.texture_rgb, mode="RGB")
+        """Encode texture to optimized JPEG bytes for fast browser transmission.
+
+        Note: self.texture_rgb is stored as a bottom-up array (iy=0 is South, iy=ny-1 is North)
+        matching ENU coordinate indexing. In standard image files and browser <img> elements,
+        row 0 is the top of the image (North). We flip vertically with np.flipud so that the
+        JPEG is a standard North-up image. When uploaded in WebGL with UNPACK_FLIP_Y_WEBGL=true,
+        texture coordinate v=0 correctly maps to South (iy=0, u_bounds.y) and v=1 maps to
+        North (iy=ny-1, u_bounds.w), aligning perfectly with heightfield raymarching.
+        """
+        topdown_rgb = np.ascontiguousarray(np.flipud(self.texture_rgb))
+        im = Image.fromarray(topdown_rgb, mode="RGB")
         buf = io.BytesIO()
         im.save(buf, format="JPEG", quality=quality, optimize=True)
         return buf.getvalue()

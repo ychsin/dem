@@ -187,8 +187,10 @@ class GPUViewer {
       }
 
       vec3 pHit = ro + tHit * rd;
-      vec2 uvHit = (pHit.xy - u_bounds.xy) / (u_bounds.zw - u_bounds.xy);
-      vec3 orthoColor = texture(u_orthoMap, uvHit).rgb;
+      vec2 uvHit = clamp((pHit.xy - u_bounds.xy) / (u_bounds.zw - u_bounds.xy), 0.0, 1.0);
+      vec2 texSize = vec2(textureSize(u_orthoMap, 0));
+      vec2 orthoUV = (uvHit * (texSize - 1.0) + 0.5) / texSize;
+      vec3 orthoColor = texture(u_orthoMap, orthoUV).rgb;
 
       if (u_haze_distance > 0.0 && u_haze_density > 0.0) {
         float haze = 1.0 - exp(-(tHit * u_haze_density) / u_haze_distance);
