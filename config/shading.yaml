@@ -1,0 +1,64 @@
+# 地景著色與陰影設定檔
+# 修改後重新執行 dem-render 即可立即套用，不需改動程式碼。
+
+# 地表著色模式：
+#   "orthophoto"  : 採用台灣內政部 NLSC 官方正射影像 (PHOTO2) 航照空圖貼圖
+#   "hypsometric" : 採用海拔高度漸層色帶 (依下方 elevation_colors)
+#   "earth"       : 經典大地自然色
+color_mode: "orthophoto"
+
+# 正射影像與海拔漸層混合比率：1.0 = 100% 正射空照圖；0.8 = 80% 空照 + 20% 海拔分層疊加；0.0 = 純海拔色
+ortho_blend: 1.0
+
+# 正射影像模式是否疊加 DEM 坡度立體陰影 (預設 false: 單純使用真實航照自然光影；若設 true 則疊加數值坡度陰影)
+ortho_hillshade: false
+
+# 正射影像模式下河川與湖泊是否直接使用真實航照貼圖 (預設 true: 河流、湖泊水體使用真實空照水色；僅外海使用海域色)
+ortho_water_texture: true
+
+# 衛星正射影像來源與品質：
+#   source:
+#     "nlsc_photo2" : 台灣內政部國土測繪中心 (NLSC) 官方通用電子地圖正射影像 (免金鑰、超高解析度)
+#     "esri"        : ESRI World Imagery 全球高解析衛星影像 (台灣外海或全球備援)
+#   quality (貼圖解析度與 DEM 網格解耦，近景可套用高達 2m~4m 的高解析空照圖磚)：
+#     "ultra"  : 極高 (~2.0m - 2.5m, zoom 16-17) - 近距離岩壁、林相極度細緻
+#     "high"   : 高 (~4.0m - 5.0m, zoom 15-16)  - 建議平衡預設
+#     "medium" : 中 (~8.0m - 10.0m, zoom 14-15)
+#     "low"    : 一般 (~20m, 與 DEM 網格同等)
+imagery:
+  source: "nlsc_photo2"
+  quality: "high"
+
+light:
+  azimuth_deg: 315.0      # 光源方位角 (0=北, 90=東, 180=南, 270=西；315=西北側光)
+  elevation_deg: 40.0     # 光源仰角 (度)
+  ambient: 0.35           # 環境光基礎亮度 (0.0 ~ 1.0)
+  diffuse: 0.70           # 坡度漫反射強度
+  slope_accent: 0.12      # 陡坡加深係數 (強化山脊立體感)
+
+haze:
+  distance_m: 110000.0    # 遠距大氣霧化特徵距離 (公尺；設 0 表示關閉)
+  density: 0.50           # 霧的濃度 (0.0=無霧, 0.3~0.5=清透, 0.7~1.0=標準, 1.5~3.0=濃霧)
+  max_opacity: 0.85       # 最遠處霧遮蔽上限 (0.0 ~ 1.0)
+  color: "#b8d1eb"        # 霧色 (#RGB 或 #RRGGBB)
+
+sky:
+  horizon: "#bdd9f2"      # 地平線天空色
+  zenith: "#2661b8"       # 天頂天空色
+  below_horizon: "#a3bdd6"
+
+# 海拔高度漸層色帶：每列為 [海拔高度(公尺), "#RGB" 或 "#RRGGBB"]
+# 當 color_mode 為 "hypsometric" 或 ortho_blend < 1.0 時套用。
+elevation_colors:
+  - [0, "#506050"]        # 0m: 綠色
+  - [2500, "#001000"]     # 2500m: 墨綠色
+  - [3500, "#fafcff"]     # 3500m+: 白色
+
+# 水體著色（自動套用於海域、河道、水庫與湖泊；由 tools/download_tw_water.py 產生水體遮罩）
+water:
+  enabled: true
+  ocean: "#1b588c"        # 海域顏色
+  river: "#2d86c8"        # 河道顏色
+  lake: "#2271b0"         # 水庫 / 湖泊顏色
+
+

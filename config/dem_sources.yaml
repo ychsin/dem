@@ -1,0 +1,44 @@
+# DEM 資料來源設定檔
+# priority 愈高愈優先使用；邊界外或 NoData 區會自動由較低優先權來源補齊。
+# 使用者可自由新增世界各地的 GeoTIFF、COG (Cloud Optimized GeoTIFF) 或 XYZ 高程圖磚來源。
+
+cache_dir: "data/cache"
+
+sources:
+  # 1. 台灣內政部 20M DTM（透過 tools/download_tw_dem.py 自動下載與更新）
+  - name: "taiwan_moi_20m"
+    type: "local_geotiff"
+    enabled: true
+    priority: 100
+    path: "data/taiwan_20m"
+    crs: "EPSG:3826"
+    description: "台灣內政部 20 公尺網格數值地形模型 (TWD97 TM2 121°)"
+
+  # 2. 全球免費免金鑰 XYZ 高程圖磚（AWS Open Data / Mapzen Terrarium）
+  #    覆蓋全球（含台灣與世界各地），支援自動磁碟快取。
+  - name: "global_aws_terrarium"
+    type: "xyz_terrarium"
+    enabled: true
+    priority: 10
+    url_template: "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png"
+    min_zoom: 1
+    max_zoom: 14
+    tile_size: 256
+    timeout: 15
+    max_workers: 6
+    description: "AWS Open Data Mapzen Terrarium 全球高程圖磚"
+
+  # 3. 範例：使用者可自行啟用或新增其他世界 DEM（如 Copernicus GLO-30 COG、日本 GSI、美國 USGS 等）
+  # - name: "custom_japan_dem"
+  #   type: "local_geotiff"
+  #   enabled: false
+  #   priority: 90
+  #   path: "data/japan_dem"
+  #   description: "使用者自訂本地 GeoTIFF 目錄或單檔"
+  #
+  # - name: "custom_remote_cog"
+  #   type: "cog"
+  #   enabled: false
+  #   priority: 50
+  #   url: "https://example.com/dem_cog.tif"
+  #   description: "遠端 Cloud Optimized GeoTIFF (HTTP Range 按需讀取)"

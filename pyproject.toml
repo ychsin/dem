@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dem-renderer"
+version = "0.1.0"
+description = "DEM Terrain Ray Tracer with Multi-Source DEM Registry, Dual Camera Projections, and Interactive Coordinate Viewer"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.26",
+    "rasterio>=1.3",
+    "pyproj>=3.6",
+    "Pillow>=10.0",
+    "PyYAML>=6.0",
+    "requests>=2.31",
+    "pyshp>=2.3",
+]
+
+[project.scripts]
+dem-render = "dem_renderer.cli:main"
+dem-viewer = "dem_renderer.viewer_server:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

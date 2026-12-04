@@ -1,0 +1,63 @@
+# Byte-compiled / optimized / C++ extensions
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.dylib
+*.dll
+*.o
+*.a
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+env/
+
+# Packaging / Distribution
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+
+# Testing
+.pytest_cache/
+.coverage
+htmlcov/
+.tox/
+.nox/
+
+# IDE / OS
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+
+# Large DEM raster data & downloaded imagery caches
+# (Download Taiwan DEM via tools/download_tw_dem.py)
+data/cache/
+data/taiwan_20m/
+
+# Rendered outputs and caches (generated dynamically by dem-render / dem-viewer)
+output/
+*.demview.npz
+*.gpu_cache.npz
+*.demview.bin
+
+# Logs and temporary files
+*.tmp
+*.log

@@ -1,0 +1,30 @@
+{
+  "updated_utc": "2026-12-03T10:44:07.378102+00:00",
+  "source": "經濟部水利署 gic.wra.gov.tw (RIVERPOLY + LAKE) + MOI 20M DTM Ocean Mask",
+  "classes": {
+    "0": "land",
+    "1": "ocean",
+    "2": "river",
+    "3": "lake_or_reservoir"
+  },
+  "file": "taiwan_water_20m.tif",
+  "id_file": "taiwan_water_ids_20m.tif",
+  "names_file": "taiwan_water_names.json",
+  "stats": {
+    "全台河川面": {
+      "polygons": 13262,
+      "class": 2
+    },
+    "全台湖泊與水庫": {
+      "polygons": 826,
+      "class": 3
+    },
+    "named_bodies": 1971,
+    "pixel_counts": {
+      "land_px": 156669336,
+      "ocean_px": 35817661,
+      "river_px": 1712695,
+      "lake_px": 264908
+    }
+  }
+}
