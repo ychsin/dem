@@ -16,7 +16,11 @@ class GPUViewer {
     this.program = null;
     this.quadVao = null;
     this.heightTex = null;
+    this.nearHeightTex = null;
     this.orthoTex = null;
+    this.nearOrthoTex = null;
+    this.fgOrthoTex = null;
+    this.anisoExt = null;
 
     this.meta = null;
     this.isRunning = false;
@@ -68,6 +72,11 @@ class GPUViewer {
     uniform int u_projection;
 
     uniform vec4 u_bounds;
+    uniform vec4 u_near_bounds;
+    uniform vec4 u_fg_bounds;
+    uniform int u_has_near_height;
+    uniform int u_has_near_ortho;
+    uniform int u_has_fg_ortho;
     uniform vec2 u_z_bounds;
     uniform float u_r_eff;
 
@@ -81,7 +90,10 @@ class GPUViewer {
     uniform vec3 u_sky_below;
 
     uniform sampler2D u_heightMap;
+    uniform sampler2D u_nearHeightMap;
     uniform sampler2D u_orthoMap;
+    uniform sampler2D u_nearOrthoMap;
+    uniform sampler2D u_fgOrthoMap;
 
     bool intersectBox2D(vec2 ro, vec2 rd, vec2 bMin, vec2 bMax, out float tEnter, out float tExit) {
       vec2 safeD = vec2(abs(rd.x) < 1e-5 ? (rd.x < 0.0 ? -1e-5 : 1e-5) : rd.x,
@@ -96,19 +108,64 @@ class GPUViewer {
       return tExit > tEnter;
     }
 
-    float sampleHeight(vec2 uv) {
-      vec2 size = vec2(textureSize(u_heightMap, 0));
+    float boxBlendWeight(vec2 uv) {
+      float edge = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
+      return smoothstep(0.0, 0.06, edge);
+    }
+
+    float sampleHeightTex(sampler2D tex, vec2 uv) {
+      vec2 size = vec2(textureSize(tex, 0));
       vec2 pos = clamp(uv, 0.0, 1.0) * (size - 1.0);
       ivec2 p0 = ivec2(floor(pos));
       ivec2 p1 = min(p0 + ivec2(1, 1), ivec2(size) - 1);
       vec2 f = fract(pos);
 
-      float h00 = texelFetch(u_heightMap, ivec2(p0.x, p0.y), 0).r;
-      float h10 = texelFetch(u_heightMap, ivec2(p1.x, p0.y), 0).r;
-      float h01 = texelFetch(u_heightMap, ivec2(p0.x, p1.y), 0).r;
-      float h11 = texelFetch(u_heightMap, ivec2(p1.x, p1.y), 0).r;
+      float h00 = texelFetch(tex, ivec2(p0.x, p0.y), 0).r;
+      float h10 = texelFetch(tex, ivec2(p1.x, p0.y), 0).r;
+      float h01 = texelFetch(tex, ivec2(p0.x, p1.y), 0).r;
+      float h11 = texelFetch(tex, ivec2(p1.x, p1.y), 0).r;
 
       return mix(mix(h00, h10, f.x), mix(h01, h11, f.x), f.y);
+    }
+
+    float sampleHeightAt(vec2 pxy) {
+      vec2 farUV = (pxy - u_bounds.xy) / (u_bounds.zw - u_bounds.xy);
+      if (u_has_near_height == 1) {
+        vec2 nearUV = (pxy - u_near_bounds.xy) / (u_near_bounds.zw - u_near_bounds.xy);
+        float w = boxBlendWeight(nearUV);
+        if (w >= 0.999) {
+          return sampleHeightTex(u_nearHeightMap, nearUV);
+        }
+        if (w > 0.0) {
+          float hNear = sampleHeightTex(u_nearHeightMap, nearUV);
+          float hFar = sampleHeightTex(u_heightMap, farUV);
+          return mix(hFar, hNear, w);
+        }
+      }
+      return sampleHeightTex(u_heightMap, farUV);
+    }
+
+    vec3 sampleOrthoTex(sampler2D tex, vec2 uv) {
+      vec2 clamped = clamp(uv, 0.0, 1.0);
+      vec2 texSize = vec2(textureSize(tex, 0));
+      vec2 orthoUV = (clamped * (texSize - 1.0) + 0.5) / texSize;
+      return texture(tex, orthoUV).rgb;
+    }
+
+    vec3 sampleOrthoAt(vec2 pxy) {
+      vec2 farUV = (pxy - u_bounds.xy) / (u_bounds.zw - u_bounds.xy);
+      vec3 col = sampleOrthoTex(u_orthoMap, farUV);
+      if (u_has_near_ortho == 1) {
+        vec2 nearUV = (pxy - u_near_bounds.xy) / (u_near_bounds.zw - u_near_bounds.xy);
+        vec3 nearCol = sampleOrthoTex(u_nearOrthoMap, nearUV);
+        col = mix(col, nearCol, boxBlendWeight(nearUV));
+      }
+      if (u_has_fg_ortho == 1) {
+        vec2 fgUV = (pxy - u_fg_bounds.xy) / (u_fg_bounds.zw - u_fg_bounds.xy);
+        vec3 fgCol = sampleOrthoTex(u_fgOrthoMap, fgUV);
+        col = mix(col, fgCol, boxBlendWeight(fgUV));
+      }
+      return col;
     }
 
     void main() {
@@ -151,23 +208,21 @@ class GPUViewer {
       float tPrev = t;
       float tHit = tExit;
 
-      for (int i = 0; i < 280; i++) {
+      for (int i = 0; i < 320; i++) {
         if (t > tExit) break;
         vec3 p = ro + t * rd;
-        vec2 uv = (p.xy - u_bounds.xy) / (u_bounds.zw - u_bounds.xy);
         float r2 = p.x * p.x + p.y * p.y;
-        float elevCurv = sampleHeight(uv) - r2 / (2.0 * u_r_eff);
+        float elevCurv = sampleHeightAt(p.xy) - r2 / (2.0 * u_r_eff);
 
         if (p.z <= elevCurv) {
           hit = true;
           float ta = tPrev;
           float tb = t;
-          for (int k = 0; k < 5; k++) {
+          for (int k = 0; k < 7; k++) {
             float tm = (ta + tb) * 0.5;
             vec3 pm = ro + tm * rd;
-            vec2 uvm = (pm.xy - u_bounds.xy) / (u_bounds.zw - u_bounds.xy);
             float r2m = pm.x * pm.x + pm.y * pm.y;
-            float emCurv = sampleHeight(uvm) - r2m / (2.0 * u_r_eff);
+            float emCurv = sampleHeightAt(pm.xy) - r2m / (2.0 * u_r_eff);
             if (pm.z <= emCurv) tb = tm;
             else ta = tm;
           }
@@ -175,7 +230,7 @@ class GPUViewer {
           break;
         }
         tPrev = t;
-        float stepSize = max(10.0, t * 0.022);
+        float stepSize = max(6.0, t * 0.018);
         t += stepSize;
       }
 
@@ -185,10 +240,7 @@ class GPUViewer {
       }
 
       vec3 pHit = ro + tHit * rd;
-      vec2 uvHit = clamp((pHit.xy - u_bounds.xy) / (u_bounds.zw - u_bounds.xy), 0.0, 1.0);
-      vec2 texSize = vec2(textureSize(u_orthoMap, 0));
-      vec2 orthoUV = (uvHit * (texSize - 1.0) + 0.5) / texSize;
-      vec3 orthoColor = texture(u_orthoMap, orthoUV).rgb;
+      vec3 orthoColor = sampleOrthoAt(pHit.xy);
 
       if (u_haze_distance > 0.0 && u_haze_density > 0.0) {
         float haze = 1.0 - exp(-(tHit * u_haze_density) / u_haze_distance);
@@ -306,52 +358,87 @@ class GPUViewer {
     this.projection = cam.projection === "equirectangular" ? 1 : 0;
     this.peaks = meta.points || [];
 
-    this.updateHUD("載入 DEM 高程場 (R32F)...");
-    const hResp = await fetch("/api/gpu/height.bin");
-    if (!hResp.ok) {
-      throw new Error(`載入高程資料失敗: HTTP ${hResp.status}`);
-    }
-    const hBuf = await hResp.arrayBuffer();
-    const hData = new Float32Array(hBuf);
     const gl = this.gl;
-
     gl.getExtension("OES_texture_float_linear");
     gl.getExtension("EXT_color_buffer_float");
+    this.anisoExt =
+      gl.getExtension("EXT_texture_filter_anisotropic") ||
+      gl.getExtension("MOZ_EXT_texture_filter_anisotropic") ||
+      gl.getExtension("WEBKIT_EXT_texture_filter_anisotropic");
 
+    const ts = Date.now();
+    const loadImage = (url) => new Promise((resolve, reject) => {
+      const im = new Image();
+      im.onload = () => resolve(im);
+      im.onerror = reject;
+      im.src = url;
+    });
+
+    this.updateHUD("載入多層高解析 DEM 與航照圖磚 (2m/6m/22.5m)...");
+    const tasks = [
+      fetch(`/api/gpu/height.bin?_t=${ts}`).then((r) => {
+        if (!r.ok) throw new Error(`載入高程資料失敗: HTTP ${r.status}`);
+        return r.arrayBuffer();
+      }),
+      loadImage(`/api/gpu/texture.jpg?_t=${ts}`),
+      meta.near_bounds && meta.near_bounds.nx
+        ? fetch(`/api/gpu/near_height.bin?_t=${ts}`).then((r) => (r.ok ? r.arrayBuffer() : null)).catch(() => null)
+        : Promise.resolve(null),
+      meta.near_bounds && meta.near_bounds.tex_nx
+        ? loadImage(`/api/gpu/near_texture.jpg?_t=${ts}`).catch(() => null)
+        : Promise.resolve(null),
+      meta.fg_bounds && meta.fg_bounds.tex_nx
+        ? loadImage(`/api/gpu/fg_texture.jpg?_t=${ts}`).catch(() => null)
+        : Promise.resolve(null),
+    ];
+
+    const [hBuf, farImg, nearHBuf, nearImg, fgImg] = await Promise.all(tasks);
+
+    this.heightTex = this.uploadHeightTexture(new Float32Array(hBuf), meta.bounds.nx, meta.bounds.ny);
+    this.nearHeightTex = nearHBuf
+      ? this.uploadHeightTexture(new Float32Array(nearHBuf), meta.near_bounds.nx, meta.near_bounds.ny)
+      : null;
+
+    this.orthoTex = this.uploadOrthoTexture(farImg);
+    this.nearOrthoTex = nearImg ? this.uploadOrthoTexture(nearImg) : null;
+    this.fgOrthoTex = fgImg ? this.uploadOrthoTexture(fgImg) : null;
+
+    this.isRunning = true;
+    this.renderLoop();
+  }
+
+  uploadHeightTexture(floatData, nx, ny) {
+    const gl = this.gl;
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
-    this.heightTex = gl.createTexture();
-    gl.bindTexture(gl.TEXTURE_2D, this.heightTex);
-    gl.texImage2D(
-      gl.TEXTURE_2D, 0, gl.R32F,
-      meta.bounds.nx, meta.bounds.ny, 0,
-      gl.RED, gl.FLOAT, hData
-    );
+    const tex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.R32F, nx, ny, 0, gl.RED, gl.FLOAT, floatData);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    return tex;
+  }
 
-    this.updateHUD("載入高解析航照圖磚...");
-    const img = new Image();
-    await new Promise((resolve, reject) => {
-      img.onload = resolve;
-      img.onerror = reject;
-      img.src = `/api/gpu/texture.jpg?_t=${Date.now()}`;
-    });
-
+  uploadOrthoTexture(img) {
+    const gl = this.gl;
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
-    this.orthoTex = gl.createTexture();
-    gl.bindTexture(gl.TEXTURE_2D, this.orthoTex);
+    const tex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, tex);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, gl.RGB, gl.UNSIGNED_BYTE, img);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.generateMipmap(gl.TEXTURE_2D);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    if (this.anisoExt) {
+      const maxAniso = Math.min(16, gl.getParameter(this.anisoExt.MAX_TEXTURE_MAX_ANISOTROPY_EXT));
+      gl.texParameterf(gl.TEXTURE_2D, this.anisoExt.TEXTURE_MAX_ANISOTROPY_EXT, maxAniso);
+    }
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
-
-    this.isRunning = true;
-    this.renderLoop();
+    return tex;
   }
 
   updateMovement(dt) {
@@ -409,8 +496,9 @@ class GPUViewer {
 
   renderFrame() {
     const gl = this.gl;
-    const w = this.canvas.clientWidth;
-    const h = this.canvas.clientHeight;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2.0);
+    const w = Math.max(1, Math.round(this.canvas.clientWidth * dpr));
+    const h = Math.max(1, Math.round(this.canvas.clientHeight * dpr));
     if (this.canvas.width !== w || this.canvas.height !== h) {
       this.canvas.width = w;
       this.canvas.height = h;
@@ -428,6 +516,13 @@ class GPUViewer {
 
     const b = this.meta.bounds;
     gl.uniform4f(gl.getUniformLocation(this.program, "u_bounds"), b.x0, b.y0, b.x1, b.y1);
+    const nb = this.meta.near_bounds || b;
+    gl.uniform4f(gl.getUniformLocation(this.program, "u_near_bounds"), nb.x0, nb.y0, nb.x1, nb.y1);
+    const fb = this.meta.fg_bounds || nb;
+    gl.uniform4f(gl.getUniformLocation(this.program, "u_fg_bounds"), fb.x0, fb.y0, fb.x1, fb.y1);
+    gl.uniform1i(gl.getUniformLocation(this.program, "u_has_near_height"), this.nearHeightTex ? 1 : 0);
+    gl.uniform1i(gl.getUniformLocation(this.program, "u_has_near_ortho"), this.nearOrthoTex ? 1 : 0);
+    gl.uniform1i(gl.getUniformLocation(this.program, "u_has_fg_ortho"), this.fgOrthoTex ? 1 : 0);
     gl.uniform2f(gl.getUniformLocation(this.program, "u_z_bounds"), b.z_min, b.z_max);
     gl.uniform1f(gl.getUniformLocation(this.program, "u_r_eff"), this.meta.r_eff);
 
@@ -447,6 +542,18 @@ class GPUViewer {
     gl.activeTexture(gl.TEXTURE1);
     gl.bindTexture(gl.TEXTURE_2D, this.orthoTex);
     gl.uniform1i(gl.getUniformLocation(this.program, "u_orthoMap"), 1);
+
+    gl.activeTexture(gl.TEXTURE2);
+    gl.bindTexture(gl.TEXTURE_2D, this.nearHeightTex || this.heightTex);
+    gl.uniform1i(gl.getUniformLocation(this.program, "u_nearHeightMap"), 2);
+
+    gl.activeTexture(gl.TEXTURE3);
+    gl.bindTexture(gl.TEXTURE_2D, this.nearOrthoTex || this.orthoTex);
+    gl.uniform1i(gl.getUniformLocation(this.program, "u_nearOrthoMap"), 3);
+
+    gl.activeTexture(gl.TEXTURE4);
+    gl.bindTexture(gl.TEXTURE_2D, this.fgOrthoTex || this.orthoTex);
+    gl.uniform1i(gl.getUniformLocation(this.program, "u_fgOrthoMap"), 4);
 
     gl.bindVertexArray(this.quadVao);
     gl.drawArrays(gl.TRIANGLES, 0, 6);

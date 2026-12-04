@@ -244,6 +244,11 @@ def test_gpu_terrain_endpoints_and_package(tmp_path):
         x0=-5000.0, y0=-5000.0, x1=5000.0, y1=5000.0, z_min=100.0, z_max=3000.0,
         nx=10, ny=10, dx=1000.0, dy=1000.0, height_f32=h_arr, texture_rgb=t_arr,
         r_eff=6371000.0, camera_meta={"lat": 23.5, "lon": 121.0}, shading_meta={"haze_distance_m": 50000.0},
+        near_bounds=(-2000.0, -2000.0, 2000.0, 2000.0),
+        near_height_f32=h_arr,
+        near_texture_rgb=t_arr,
+        fg_bounds=(-800.0, -800.0, 800.0, 800.0),
+        fg_texture_rgb=t_arr,
     )
     h_bytes = pkg.height_bytes()
     assert len(h_bytes) == 10 * 10 * 4
@@ -305,6 +310,16 @@ def test_gpu_terrain_endpoints_and_package(tmp_path):
         # Test texture.jpg endpoint
         tex_resp = urllib.request.urlopen(f"{base}/api/gpu/texture.jpg").read()
         assert tex_resp[:3] == b"\xff\xd8\xff"
+
+        # Test multi-LOD near & foreground endpoints
+        assert gpu_meta["near_bounds"]["nx"] == 10
+        assert gpu_meta["fg_bounds"]["tex_nx"] == 10
+        nh_resp = urllib.request.urlopen(f"{base}/api/gpu/near_height.bin").read()
+        assert len(nh_resp) == 10 * 10 * 4
+        ntex_resp = urllib.request.urlopen(f"{base}/api/gpu/near_texture.jpg").read()
+        assert ntex_resp[:3] == b"\xff\xd8\xff"
+        fgtex_resp = urllib.request.urlopen(f"{base}/api/gpu/fg_texture.jpg").read()
+        assert fgtex_resp[:3] == b"\xff\xd8\xff"
     finally:
         mgr.close()
         srv.shutdown()

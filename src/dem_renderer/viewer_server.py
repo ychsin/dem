@@ -205,6 +205,33 @@ def make_manager_handler(
                     return self._send(HTTPStatus.OK, "image/jpeg", pkg.texture_jpeg_bytes(), extra_headers=no_cache)
                 except Exception as exc:
                     return self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"GPU texture error: {exc}"})
+            if path == "/api/gpu/near_height.bin":
+                try:
+                    pkg = manager.get_gpu_terrain()
+                    data = pkg.near_height_bytes() if pkg is not None else None
+                    if data is None:
+                        return self._send_json(HTTPStatus.NOT_FOUND, {"error": "GPU near height not available"})
+                    return self._send(HTTPStatus.OK, "application/octet-stream", data, extra_headers=no_cache)
+                except Exception as exc:
+                    return self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"GPU near height error: {exc}"})
+            if path == "/api/gpu/near_texture.jpg":
+                try:
+                    pkg = manager.get_gpu_terrain()
+                    data = pkg.near_texture_jpeg_bytes() if pkg is not None else None
+                    if data is None:
+                        return self._send_json(HTTPStatus.NOT_FOUND, {"error": "GPU near texture not available"})
+                    return self._send(HTTPStatus.OK, "image/jpeg", data, extra_headers=no_cache)
+                except Exception as exc:
+                    return self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"GPU near texture error: {exc}"})
+            if path == "/api/gpu/fg_texture.jpg":
+                try:
+                    pkg = manager.get_gpu_terrain()
+                    data = pkg.fg_texture_jpeg_bytes() if pkg is not None else None
+                    if data is None:
+                        return self._send_json(HTTPStatus.NOT_FOUND, {"error": "GPU foreground texture not available"})
+                    return self._send(HTTPStatus.OK, "image/jpeg", data, extra_headers=no_cache)
+                except Exception as exc:
+                    return self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"GPU foreground texture error: {exc}"})
             if path == "/api/points":
                 return self._send_json(HTTPStatus.OK, {"points": active.visible_points})
             if path == "/api/image.png":
