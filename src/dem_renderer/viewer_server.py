@@ -101,8 +101,8 @@ def make_manager_handler(
             self.end_headers()
             self.wfile.write(body)
 
-        def _send_json(self, code: int, payload: Any) -> None:
-            self._send(code, "application/json; charset=utf-8", json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+        def _send_json(self, code: int, payload: Any, extra_headers: Optional[Dict[str, str]] = None) -> None:
+            self._send(code, "application/json; charset=utf-8", json.dumps(payload, ensure_ascii=False).encode("utf-8"), extra_headers=extra_headers)
 
         def _require_auth(self, cred: Optional[tuple[str, str]], realm: str) -> bool:
             if cred is None or _check_basic_auth(self.headers.get("Authorization"), cred):
@@ -178,6 +178,7 @@ def make_manager_handler(
 
             if active is None:
                 return self._send_json(HTTPStatus.NOT_FOUND, {"error": "No scene loaded"})
+            no_cache = {"Cache-Control": "no-cache, no-store, must-revalidate"}
             if path == "/api/gpu/metadata":
                 try:
                     pkg = manager.get_gpu_terrain()
@@ -185,7 +186,7 @@ def make_manager_handler(
                         return self._send_json(HTTPStatus.NOT_FOUND, {"error": "GPU terrain not available"})
                     meta = pkg.metadata_dict()
                     meta["points"] = active.visible_points
-                    return self._send_json(HTTPStatus.OK, meta)
+                    return self._send_json(HTTPStatus.OK, meta, extra_headers=no_cache)
                 except Exception as exc:
                     return self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"GPU terrain error: {exc}"})
             if path == "/api/gpu/height.bin":
@@ -193,7 +194,7 @@ def make_manager_handler(
                     pkg = manager.get_gpu_terrain()
                     if pkg is None:
                         return self._send_json(HTTPStatus.NOT_FOUND, {"error": "GPU terrain not available"})
-                    return self._send(HTTPStatus.OK, "application/octet-stream", pkg.height_bytes())
+                    return self._send(HTTPStatus.OK, "application/octet-stream", pkg.height_bytes(), extra_headers=no_cache)
                 except Exception as exc:
                     return self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"GPU height error: {exc}"})
             if path == "/api/gpu/texture.jpg":
@@ -201,7 +202,7 @@ def make_manager_handler(
                     pkg = manager.get_gpu_terrain()
                     if pkg is None:
                         return self._send_json(HTTPStatus.NOT_FOUND, {"error": "GPU terrain not available"})
-                    return self._send(HTTPStatus.OK, "image/jpeg", pkg.texture_jpeg_bytes())
+                    return self._send(HTTPStatus.OK, "image/jpeg", pkg.texture_jpeg_bytes(), extra_headers=no_cache)
                 except Exception as exc:
                     return self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"GPU texture error: {exc}"})
             if path == "/api/points":

@@ -113,6 +113,9 @@ def build_gpu_terrain(
 
     max_dist = float(render.get("max_distance_m", radius_m))
     r = min(radius_m, max(15000.0, max_dist))
+    # Snap radius to a multiple of 200m so both res_m (40m) and tex_res_m (25m)
+    # divide 2*r evenly with identical exact outer boundaries.
+    r = float(np.ceil(r / 200.0) * 200.0)
 
     x0, y0 = -r, -r
     x1, y1 = r, r

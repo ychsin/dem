@@ -156,10 +156,9 @@ class GPUViewer {
         vec3 p = ro + t * rd;
         vec2 uv = (p.xy - u_bounds.xy) / (u_bounds.zw - u_bounds.xy);
         float r2 = p.x * p.x + p.y * p.y;
-        float zCurv = p.z - r2 / (2.0 * u_r_eff);
-        float elev = sampleHeight(uv);
+        float elevCurv = sampleHeight(uv) - r2 / (2.0 * u_r_eff);
 
-        if (zCurv <= elev) {
+        if (p.z <= elevCurv) {
           hit = true;
           float ta = tPrev;
           float tb = t;
@@ -168,9 +167,8 @@ class GPUViewer {
             vec3 pm = ro + tm * rd;
             vec2 uvm = (pm.xy - u_bounds.xy) / (u_bounds.zw - u_bounds.xy);
             float r2m = pm.x * pm.x + pm.y * pm.y;
-            float zcm = pm.z - r2m / (2.0 * u_r_eff);
-            float em = sampleHeight(uvm);
-            if (zcm <= em) tb = tm;
+            float emCurv = sampleHeight(uvm) - r2m / (2.0 * u_r_eff);
+            if (pm.z <= emCurv) tb = tm;
             else ta = tm;
           }
           tHit = (ta + tb) * 0.5;
@@ -339,7 +337,7 @@ class GPUViewer {
     await new Promise((resolve, reject) => {
       img.onload = resolve;
       img.onerror = reject;
-      img.src = "/api/gpu/texture.jpg";
+      img.src = `/api/gpu/texture.jpg?_t=${Date.now()}`;
     });
 
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
