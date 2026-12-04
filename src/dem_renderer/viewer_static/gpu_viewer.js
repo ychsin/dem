@@ -576,8 +576,92 @@ class GPUViewer {
       <span>仰角: <b>${elDeg.toFixed(1)}°</b></span>
       <span>視角: <b>${hfovDeg.toFixed(1)}°</b></span>
       <span>高度: <b>${alt}m</b></span>
+      <button id="btnGpuSnapshotRender" style="margin-left:6px;padding:2px 8px;font-size:11px;background:#0284c7;color:#fff;border:1px solid #38bdf8;border-radius:4px;cursor:pointer;font-weight:700;" title="以此 GPU 畫面角度立即開啟新增繪製並渲染">📸 以此視角直接渲染</button>
       <span style="color:#64748b;font-size:11px;">[拖曳旋轉 / 滾輪縮放 / WASD 飛行]</span>
     `;
+    const btnSnap = document.getElementById("btnGpuSnapshotRender");
+    if (btnSnap) {
+      btnSnap.onclick = (e) => {
+        e.stopPropagation();
+        if (typeof window.renderGpuCurrentView === "function") {
+          window.renderGpuCurrentView();
+        }
+      };
+    }
+  }
+
+  getCurrentViewParams() {
+    if (!this.meta) return null;
+    const origin = this.meta.enu_origin || { lat: 23.5, lon: 121.0, alt_msl: 1000.0 };
+    const lat0Deg = origin.lat;
+    const lon0Deg = origin.lon;
+    const alt0 = origin.alt_msl;
+
+    // Convert local ENU camPos (dx=East, dy=North, dz=Up) to WGS84 Geodetic
+    const a = 6378137.0;
+    const b = 6356752.314245;
+    const e2 = 0.00669437999014;
+    const ep2 = 0.00673949674228;
+
+    const phi0 = lat0Deg * (Math.PI / 180.0);
+    const lam0 = lon0Deg * (Math.PI / 180.0);
+    const s0 = Math.sin(phi0), c0 = Math.cos(phi0);
+    const so0 = Math.sin(lam0), co0 = Math.cos(lam0);
+
+    const n0 = a / Math.sqrt(1.0 - e2 * s0 * s0);
+    const x0 = (n0 + alt0) * c0 * co0;
+    const y0 = (n0 + alt0) * c0 * so0;
+    const z0 = (n0 * (1.0 - e2) + alt0) * s0;
+
+    const e = this.camPos[0];
+    const n = this.camPos[1];
+    const u = this.camPos[2] - alt0;
+
+    const dx = -so0 * e - s0 * co0 * n + c0 * co0 * u;
+    const dy =  co0 * e - s0 * so0 * n + c0 * so0 * u;
+    const dz =  c0 * n + s0 * u;
+
+    const x = x0 + dx, y = y0 + dy, z = z0 + dz;
+    const p = Math.hypot(x, y);
+    const th = Math.atan2(z * a, p * b);
+    let lat = Math.atan2(
+      z + ep2 * b * Math.pow(Math.sin(th), 3),
+      p - e2 * a * Math.pow(Math.cos(th), 3)
+    );
+    const lon = Math.atan2(y, x);
+
+    for (let i = 0; i < 2; i++) {
+      const sl = Math.sin(lat), cl = Math.cos(lat);
+      const ni = a / Math.sqrt(1.0 - e2 * sl * sl);
+      const hi = Math.abs(cl) > 1e-10 ? p / cl - ni : Math.abs(z) / Math.abs(sl) - ni * (1.0 - e2);
+      lat = Math.atan2(z, p * (1.0 - e2 * ni / (ni + hi)));
+    }
+
+    const curLat = lat * (180.0 / Math.PI);
+    const curLon = lon * (180.0 / Math.PI);
+    const curAlt = Math.round(this.camPos[2]);
+
+    const azDeg = (((this.azimuth * 180.0 / Math.PI) % 360) + 360) % 360;
+    const elDeg = this.elevation * 180.0 / Math.PI;
+    const hfovDeg = this.hfov * 180.0 / Math.PI;
+
+    const aspect = this.canvas.clientWidth / Math.max(1, this.canvas.clientHeight);
+    const tanHalfH = Math.tan(this.hfov * 0.5);
+    const tanHalfV = tanHalfH / aspect;
+    const vfovDeg = 2.0 * Math.atan(tanHalfV) * (180.0 / Math.PI);
+
+    return {
+      lat: Number(curLat.toFixed(5)),
+      lon: Number(curLon.toFixed(5)),
+      alt: curAlt,
+      altMode: "msl",
+      az: Number(azDeg.toFixed(1)),
+      el: Number(elDeg.toFixed(1)),
+      hfov: Math.round(hfovDeg),
+      vfov: Math.max(5, Math.min(120, Math.round(vfovDeg))),
+      proj: this.projection === 1 ? "equirectangular" : "pinhole",
+      scene_id: this.meta.scene_id || "scene",
+    };
   }
 
   stop() {

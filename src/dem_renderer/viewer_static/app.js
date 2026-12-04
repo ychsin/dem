@@ -649,6 +649,13 @@ if (btnToggleGpu && gpuCanvas && gpuHud) {
     }
   };
 }
+window.getGpuViewParams = function() {
+  if (gpuViewerInstance) {
+    return gpuViewerInstance.getCurrentViewParams();
+  }
+  return null;
+};
+
 const btnTogglePanel = document.getElementById("btnTogglePanel");
 const asideEl = document.querySelector("aside");
 if (btnTogglePanel && asideEl) {

@@ -123,6 +123,7 @@
   function fillForm(p) {
     if (p.name) document.getElementById("rfName").value = p.name;
     if (p.colorMode) document.getElementById("rfColorMode").value = p.colorMode;
+    if (p.orthoQuality) document.getElementById("rfOrthoQuality").value = p.orthoQuality;
     if (p.proj) document.getElementById("rfProj").value = p.proj;
     if (p.lat != null) document.getElementById("rfLat").value = Number(p.lat).toFixed(5);
     if (p.lon != null) document.getElementById("rfLon").value = Number(p.lon).toFixed(5);
@@ -136,6 +137,7 @@
     if (p.h != null) document.getElementById("rfHeight").value = p.h;
     if (p.maxDist != null) document.getElementById("rfMaxDist").value = p.maxDist;
     if (p.haze != null) document.getElementById("rfHaze").value = p.haze;
+    if (p.water != null) document.getElementById("rfWater").checked = Boolean(p.water);
   }
 
   function updateJobUI(st) {
@@ -205,6 +207,72 @@
       haze: r.haze_density ?? "",
     });
   };
+
+  const applyGpuViewParams = (directRender = false) => {
+    let p = typeof window.getGpuViewParams === "function" ? window.getGpuViewParams() : null;
+    if (!p) {
+      const info = window.demViewer?.getCurrentInfo();
+      const c = info?.metadata?.camera;
+      if (c) {
+        p = {
+          lat: c.lat, lon: c.lon, alt: c.altitude_msl_m, altMode: "msl",
+          az: c.azimuth_deg, el: c.elevation_deg, hfov: c.hfov_deg, vfov: c.vfov_deg,
+          proj: c.projection, scene_id: info.active_scene_id || "scene",
+        };
+      }
+    }
+    if (!p) {
+      alert("尚未取得 GPU 視角資料，請先開啟「🚀 GPU 3D 即時模式」旋轉或漫遊至喜好的視角。");
+      return false;
+    }
+
+    const azStr = Math.round(p.az);
+    const elStr = Math.round(p.el);
+    const sceneBase = (p.scene_id || "gpu").replace(/_gpu.*$/, "").replace(/_new.*$/, "");
+    const baseName = `${sceneBase}_gpu_az${azStr}_el${elStr}`;
+
+    fillForm({
+      name: baseName,
+      colorMode: "orthophoto",
+      orthoQuality: "ultra",
+      proj: p.proj,
+      lat: p.lat,
+      lon: p.lon,
+      alt: p.alt,
+      altMode: "msl",
+      az: p.az,
+      el: p.el,
+      hfov: p.hfov,
+      vfov: p.vfov,
+      w: 1920,
+      h: 1080,
+      water: true,
+    });
+
+    if (directRender) {
+      renderModal.classList.add("open");
+      renderStatusText.textContent = "🚀 套用 GPU 視角參數中，準備啟動 CPU 渲染...";
+      renderStatusText.style.color = "#38bdf8";
+      setTimeout(() => {
+        if (typeof renderForm.requestSubmit === "function") {
+          renderForm.requestSubmit();
+        } else {
+          document.getElementById("btnStartRender").click();
+        }
+      }, 50);
+    }
+    return true;
+  };
+
+  const btnFillGpuAndRender = document.getElementById("btnFillGpuAndRender");
+  if (btnFillGpuAndRender) {
+    btnFillGpuAndRender.onclick = () => applyGpuViewParams(true);
+  }
+  const btnFillGpu = document.getElementById("btnFillGpu");
+  if (btnFillGpu) {
+    btnFillGpu.onclick = () => applyGpuViewParams(false);
+  }
+  window.renderGpuCurrentView = () => applyGpuViewParams(true);
   document.getElementById("btnFlyToSelected").onclick = () => {
     const sel = window.demViewer.getCurrentSelection();
     if (!sel) { alert("請先在畫面上移動滑鼠或輕點選取一個地面位置或三角點"); return; }
