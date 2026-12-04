@@ -39,7 +39,7 @@ class GPUViewer {
     this.isDragging = false;
     this.lastMouseX = 0;
     this.lastMouseY = 0;
-    this.moveSpeed = 120.0;
+    this.moveSpeed = 480.0;
 
     this.peaks = [];
     this.initShaders();
