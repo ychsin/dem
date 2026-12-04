@@ -320,6 +320,19 @@ def test_gpu_terrain_endpoints_and_package(tmp_path):
         assert ntex_resp[:3] == b"\xff\xd8\xff"
         fgtex_resp = urllib.request.urlopen(f"{base}/api/gpu/fg_texture.jpg").read()
         assert fgtex_resp[:3] == b"\xff\xd8\xff"
+
+        # Test recenter endpoint with mocked build_gpu_terrain
+        from unittest.mock import patch
+        with patch("dem_renderer.gpu_terrain.build_gpu_terrain", return_value=pkg):
+            recenter_req = urllib.request.Request(
+                f"{base}/api/gpu/recenter",
+                data=json.dumps({"lat": 24.1, "lon": 121.3, "alt": 2500.0}).encode(),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            recenter_res = json.loads(urllib.request.urlopen(recenter_req).read())
+            assert recenter_res["scene_id"] == "test_gpu"
+            assert recenter_res["bounds"]["nx"] == 10
     finally:
         mgr.close()
         srv.shutdown()

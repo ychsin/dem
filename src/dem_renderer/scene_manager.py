@@ -261,6 +261,41 @@ class SceneManager:
             self._gpu_cache[target_id] = pkg
             return pkg
 
+    def recenter_gpu_terrain(
+        self,
+        lat: float,
+        lon: float,
+        alt_m: float = 1000.0,
+        scene_id: Optional[str] = None,
+    ) -> Optional[Any]:
+        """Dynamically re-center GPU terrain around arbitrary new camera coordinates."""
+        with self._lock:
+            act = self._active
+            target_id = scene_id or (act.scene_id if act else "recenter")
+            if act and act.scene_id == target_id:
+                base_meta = dict(act.scene.metadata)
+            else:
+                p = self._resolve_scene_path(target_id)
+                base_meta = read_npz_metadata_fast(p) if p.exists() else {}
+
+            cam = dict(base_meta.get("camera", {}))
+            cam["lat"] = float(lat)
+            cam["lon"] = float(lon)
+            cam["altitude_msl_m"] = float(alt_m)
+            base_meta["camera"] = cam
+
+            recenter_id = f"{target_id}_lat{lat:.4f}_lon{lon:.4f}"
+            from dem_renderer.gpu_terrain import build_gpu_terrain
+            pkg = build_gpu_terrain(
+                scene_id=recenter_id,
+                meta=base_meta,
+                registry=self.registry,
+                cache_dir=self.output_dir,
+            )
+            self._gpu_cache[target_id] = pkg
+            self._gpu_cache[recenter_id] = pkg
+            return pkg
+
     def _resolve_scene_path(self, scene_id: str) -> Path:
         sid = validate_scene_id(scene_id)
         p = (self.output_dir / f"{sid}.demview.npz").resolve()

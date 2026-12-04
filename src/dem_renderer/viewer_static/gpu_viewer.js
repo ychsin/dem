@@ -248,6 +248,11 @@ class GPUViewer {
         orthoColor = mix(orthoColor, u_haze_color, haze);
       }
 
+      // Smooth fade out to sky/haze horizon near box exit to prevent hard cutoff edge
+      float distToExit = tExit - tHit;
+      float edgeFade = smoothstep(100.0, 3500.0, distToExit);
+      orthoColor = mix(skyCol, orthoColor, edgeFade);
+
       fragColor = vec4(orthoColor, 1.0);
     }`;
 
@@ -366,6 +371,14 @@ class GPUViewer {
       gl.getExtension("MOZ_EXT_texture_filter_anisotropic") ||
       gl.getExtension("WEBKIT_EXT_texture_filter_anisotropic");
 
+    await this.reloadTexturesAndHeight();
+
+    this.isRunning = true;
+    this.renderLoop();
+  }
+
+  async reloadTexturesAndHeight() {
+    const meta = this.meta;
     const ts = Date.now();
     const loadImage = (url) => new Promise((resolve, reject) => {
       const im = new Image();
@@ -402,9 +415,6 @@ class GPUViewer {
     this.orthoTex = this.uploadOrthoTexture(farImg);
     this.nearOrthoTex = nearImg ? this.uploadOrthoTexture(nearImg) : null;
     this.fgOrthoTex = fgImg ? this.uploadOrthoTexture(fgImg) : null;
-
-    this.isRunning = true;
-    this.renderLoop();
   }
 
   uploadHeightTexture(floatData, nx, ny) {
@@ -565,20 +575,35 @@ class GPUViewer {
       this.hud.innerHTML = `<span style="color:#38bdf8;">${customMsg}</span>`;
       return;
     }
-    const azDeg = (((this.azimuth * 180.0 / Math.PI) % 360) + 360) % 360;
-    const elDeg = this.elevation * 180.0 / Math.PI;
-    const hfovDeg = this.hfov * 180.0 / Math.PI;
-    const alt = Math.round(this.camPos[2]);
+    const p = this.getCurrentViewParams();
+    const azDeg = p ? p.az : ((((this.azimuth * 180.0 / Math.PI) % 360) + 360) % 360);
+    const elDeg = p ? p.el : (this.elevation * 180.0 / Math.PI);
+    const hfovDeg = p ? p.hfov : Math.round(this.hfov * 180.0 / Math.PI);
+    const alt = p ? p.alt : Math.round(this.camPos[2]);
+    const latStr = p ? p.lat.toFixed(5) : "0";
+    const lonStr = p ? p.lon.toFixed(5) : "0";
+
     this.hud.innerHTML = `
-      <span style="color:#22c55e;font-weight:700;">🚀 GPU 即時渲染 (${this.fps} FPS)</span>
+      <span style="color:#22c55e;font-weight:700;">🚀 GPU 即時 (${this.fps} FPS)</span>
       <span style="color:#94a3b8;">|</span>
-      <span>方位角: <b>${azDeg.toFixed(1)}°</b></span>
+      <span>方位: <b>${azDeg.toFixed(1)}°</b></span>
       <span>仰角: <b>${elDeg.toFixed(1)}°</b></span>
-      <span>視角: <b>${hfovDeg.toFixed(1)}°</b></span>
+      <span>視角: <b>${hfovDeg}°</b></span>
       <span>高度: <b>${alt}m</b></span>
-      <button id="btnGpuSnapshotRender" style="margin-left:6px;padding:2px 8px;font-size:11px;background:#0284c7;color:#fff;border:1px solid #38bdf8;border-radius:4px;cursor:pointer;font-weight:700;" title="以此 GPU 畫面角度立即開啟新增繪製並渲染">📸 以此視角直接渲染</button>
+      <a href="https://www.google.com/maps?q=${latStr},${lonStr}" target="_blank" rel="noopener noreferrer" style="color:#38bdf8;text-decoration:none;font-weight:700;padding:2px 6px;background:rgba(15,23,42,0.6);border:1px solid #38bdf8;border-radius:4px;font-size:11px;" title="在新分頁的 Google Maps 中開啟當前經緯度坐標 (${latStr}, ${lonStr})">🗺️ Google 地圖</a>
+      <button id="btnGpuRecenter" style="margin-left:4px;padding:2px 8px;font-size:11px;background:#0d9488;color:#fff;border:1px solid #2dd4bf;border-radius:4px;cursor:pointer;font-weight:700;" title="以目前相機飛行位置為新中心，重新下載周圍 ±45km DEM 與高解析貼圖">📍 置中更新地形</button>
+      <button id="btnGpuSnapshotRender" style="margin-left:4px;padding:2px 8px;font-size:11px;background:#0284c7;color:#fff;border:1px solid #38bdf8;border-radius:4px;cursor:pointer;font-weight:700;" title="以此 GPU 畫面角度立即開啟新增繪製並渲染">📸 以此視角直接渲染</button>
       <span style="color:#64748b;font-size:11px;">[拖曳旋轉 / 滾輪縮放 / WASD 飛行]</span>
     `;
+
+    const btnRecenter = document.getElementById("btnGpuRecenter");
+    if (btnRecenter) {
+      btnRecenter.onclick = (e) => {
+        e.stopPropagation();
+        this.recenterAtCurrentPosition();
+      };
+    }
+
     const btnSnap = document.getElementById("btnGpuSnapshotRender");
     if (btnSnap) {
       btnSnap.onclick = (e) => {
@@ -662,6 +687,58 @@ class GPUViewer {
       proj: this.projection === 1 ? "equirectangular" : "pinhole",
       scene_id: this.meta.scene_id || "scene",
     };
+  }
+
+  async recenterAtCurrentPosition() {
+    const p = this.getCurrentViewParams();
+    if (!p) return;
+    await this.recenterTerrain(p.lat, p.lon, p.alt);
+  }
+
+  async recenterTerrain(lat, lon, alt) {
+    this.updateHUD(`🔄 正在以 (${lat.toFixed(4)}, ${lon.toFixed(4)}) 為新中心下載 ±45km 地形...`);
+    try {
+      const resp = await fetch("/api/gpu/recenter", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ lat, lon, alt }),
+      });
+      if (!resp.ok) {
+        throw new Error(`HTTP ${resp.status}`);
+      }
+      const newMeta = await resp.json();
+      this.meta = newMeta;
+      this.camPos[0] = 0.0;
+      this.camPos[1] = 0.0;
+      this.camPos[2] = alt;
+      await this.reloadTexturesAndHeight();
+      this.updateHUD();
+    } catch (err) {
+      alert(`置中更新地形失敗: ${err.message}`);
+      this.updateHUD();
+    }
+  }
+
+  async setCameraView(p) {
+    if (p.az != null) this.azimuth = (p.az * Math.PI) / 180.0;
+    if (p.el != null) this.elevation = (p.el * Math.PI) / 180.0;
+    if (p.hfov != null) this.hfov = (p.hfov * Math.PI) / 180.0;
+    if (p.proj != null) this.projection = p.proj;
+
+    const cur = this.getCurrentViewParams();
+    if (!cur) return;
+    const dLat = (p.lat - cur.lat) * 111132.95;
+    const dLon = (p.lon - cur.lon) * 111412.84 * Math.cos((cur.lat * Math.PI) / 180.0);
+    const dist = Math.hypot(dLat, dLon);
+
+    if (dist > 3000.0) {
+      await this.recenterTerrain(p.lat, p.lon, p.alt);
+    } else {
+      this.camPos[0] += dLon;
+      this.camPos[1] += dLat;
+      this.camPos[2] = p.alt;
+    }
+    this.updateHUD();
   }
 
   stop() {

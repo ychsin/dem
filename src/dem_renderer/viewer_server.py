@@ -279,6 +279,21 @@ def make_manager_handler(
             if body is None:
                 return self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid JSON body"})
 
+            if path == "/api/gpu/recenter":
+                lat = float(body.get("lat", 23.5))
+                lon = float(body.get("lon", 121.0))
+                alt = float(body.get("alt", 1000.0))
+                try:
+                    pkg = manager.recenter_gpu_terrain(lat=lat, lon=lon, alt_m=alt)
+                    if pkg is None:
+                        return self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "Failed to recenter GPU terrain"})
+                    active = manager.get_active()
+                    meta = pkg.metadata_dict()
+                    meta["points"] = active.visible_points if active else []
+                    return self._send_json(HTTPStatus.OK, meta, extra_headers={"Cache-Control": "no-cache, no-store, must-revalidate"})
+                except Exception as exc:
+                    return self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"Recenter error: {exc}"})
+
             if path == "/api/scenes/select":
                 sid = str(body.get("id", ""))
                 try:

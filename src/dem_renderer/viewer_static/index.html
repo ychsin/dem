@@ -275,6 +275,7 @@
         <button type="button" id="btnFillCurrent">帶入目前畫面參數</button>
         <button type="button" id="btnFillGpuAndRender" class="primary" style="background:#0284c7;border-color:#38bdf8;font-weight:700;" title="帶入 GPU 3D 即時視角畫面參數並立即啟動 CPU 高畫質渲染">🚀 套用 GPU 視角並直接渲染</button>
         <button type="button" id="btnFillGpu" style="border-color:#38bdf8;" title="僅帶入 GPU 視角畫面參數至表單，可微調後再繪製">帶入 GPU 視角</button>
+        <button type="button" id="btnApplyFormToGpu" style="background:#0284c7;border-color:#38bdf8;color:#fff;font-weight:700;" title="將目前表單設定的經緯度、高度、視角參數立即套用給 GPU 3D 模式">🎮 設定為 GPU 視角</button>
         <button type="button" id="btnFlyToSelected">以目前選取點為觀察點</button>
         <select id="presetSelect" class="scene-select">
           <option value="">-- 套用台灣景點範本 --</option>
@@ -289,18 +290,18 @@
         <label>著色貼圖模式<select id="rfColorMode"><option value="orthophoto" selected>內政部正射影像 (空照貼圖)</option><option value="hypsometric">海拔漸層配色</option><option value="earth">經典大地色</option></select></label>
         <label>近景貼圖品質<select id="rfOrthoQuality"><option value="extreme">極限 (~1.0m, zoom 17-18)</option><option value="ultra" selected>超高 (~1.8m, zoom 16-17)</option><option value="high">高 (~4.0m, zoom 15-16)</option><option value="medium">中 (~8.0m, zoom 14-15)</option><option value="low">一般 (~20m)</option></select></label>
         <label>投影模式<select id="rfProj"><option value="pinhole">pinhole (針孔透視)</option><option value="equirectangular">equirectangular (等距角全景)</option></select></label>
-        <label>緯度 (Lat)<input id="rfLat" type="number" step="0.00001" required value="23.4875"></label>
-        <label>經度 (Lon)<input id="rfLon" type="number" step="0.00001" required value="120.9594"></label>
-        <label>觀察高度 (m)<input id="rfAlt" type="number" step="1" required value="3860"></label>
+        <label>緯度 (Lat)<input id="rfLat" type="number" step="any" required value="23.4875"></label>
+        <label>經度 (Lon)<input id="rfLon" type="number" step="any" required value="120.9594"></label>
+        <label>觀察高度 (m)<input id="rfAlt" type="number" step="any" required value="3860"></label>
         <label>高度基準<select id="rfAltMode"><option value="msl">MSL (海拔高度)</option><option value="agl">AGL (離地高度)</option></select></label>
-        <label>方位角 (0=北 90=東)<input id="rfAz" type="number" step="0.5" required value="185"></label>
-        <label>仰角 (-90 ~ 90)<input id="rfEl" type="number" step="0.5" required value="0"></label>
-        <label>水平視角 HFOV (°)<input id="rfHfov" type="number" step="1" required value="65"></label>
-        <label>垂直視角 VFOV (°)<input id="rfVfov" type="number" step="1" required value="38"></label>
-        <label>寬度 (px, ≤16384)<input id="rfWidth" type="number" min="64" max="16384" required value="1920"></label>
-        <label>高度 (px, ≤8192)<input id="rfHeight" type="number" min="64" max="8192" required value="1080"></label>
-        <label>最大視距 (m)<input id="rfMaxDist" type="number" min="500" max="250000" step="1000" value="80000"></label>
-        <label>霧濃度 (0=無霧, 留空用設定檔)<input id="rfHaze" type="number" min="0" max="10" step="0.1" placeholder="預設 0.72"></label>
+        <label>方位角 (0=北 90=東)<input id="rfAz" type="number" step="any" min="0" max="360" required value="185"></label>
+        <label>仰角 (-90 ~ 90)<input id="rfEl" type="number" step="any" min="-90" max="90" required value="0"></label>
+        <label>水平視角 HFOV (°)<input id="rfHfov" type="number" step="any" min="1" max="175" required value="65"></label>
+        <label>垂直視角 VFOV (°)<input id="rfVfov" type="number" step="any" min="1" max="175" required value="38"></label>
+        <label>寬度 (px, ≤16384)<input id="rfWidth" type="number" min="64" max="16384" step="1" required value="1920"></label>
+        <label>高度 (px, ≤8192)<input id="rfHeight" type="number" min="64" max="8192" step="1" required value="1080"></label>
+        <label>最大視距 (m)<input id="rfMaxDist" type="number" min="500" max="250000" step="any" value="80000"></label>
+        <label>霧濃度 (0=無霧, 留空用設定檔)<input id="rfHaze" type="number" min="0" max="10" step="any" placeholder="預設 0.72"></label>
         <label style="flex-direction:row;align-items:center;gap:6px;grid-column:span 2;">
           <input id="rfWater" type="checkbox" checked> 啟用河道／湖泊／海域水色繪製
         </label>

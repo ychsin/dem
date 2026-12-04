@@ -218,6 +218,7 @@
           lat: c.lat, lon: c.lon, alt: c.altitude_msl_m, altMode: "msl",
           az: c.azimuth_deg, el: c.elevation_deg, hfov: c.hfov_deg, vfov: c.vfov_deg,
           proj: c.projection, scene_id: info.active_scene_id || "scene",
+          maxDist: info?.metadata?.render?.max_distance_m || 80000,
         };
       }
     }
@@ -226,8 +227,14 @@
       return false;
     }
 
-    const azStr = Math.round(p.az);
-    const elStr = Math.round(p.el);
+    const cleanAz = Number((((p.az % 360) + 360) % 360).toFixed(1));
+    const cleanEl = Number(Math.max(-89.9, Math.min(89.9, p.el)).toFixed(1));
+    const cleanHfov = Math.max(5, Math.min(170, Math.round(p.hfov)));
+    const cleanVfov = Math.max(5, Math.min(170, Math.round(p.vfov || (cleanHfov * 9 / 16))));
+    const cleanMaxDist = Math.round(Math.max(1000, Math.min(250000, p.maxDist || 80000)));
+
+    const azStr = Math.round(cleanAz);
+    const elStr = Math.round(cleanEl);
     const sceneBase = (p.scene_id || "gpu").replace(/_gpu.*$/, "").replace(/_new.*$/, "");
     const baseName = `${sceneBase}_gpu_az${azStr}_el${elStr}`;
 
@@ -235,17 +242,18 @@
       name: baseName,
       colorMode: "orthophoto",
       orthoQuality: "ultra",
-      proj: p.proj,
+      proj: p.proj || "pinhole",
       lat: p.lat,
       lon: p.lon,
       alt: p.alt,
       altMode: "msl",
-      az: p.az,
-      el: p.el,
-      hfov: p.hfov,
-      vfov: p.vfov,
+      az: cleanAz,
+      el: cleanEl,
+      hfov: cleanHfov,
+      vfov: cleanVfov,
       w: 1920,
       h: 1080,
+      maxDist: cleanMaxDist,
       water: true,
     });
 
@@ -271,6 +279,29 @@
   const btnFillGpu = document.getElementById("btnFillGpu");
   if (btnFillGpu) {
     btnFillGpu.onclick = () => applyGpuViewParams(false);
+  }
+  const btnApplyFormToGpu = document.getElementById("btnApplyFormToGpu");
+  if (btnApplyFormToGpu) {
+    btnApplyFormToGpu.onclick = async () => {
+      const lat = parseFloat(document.getElementById("rfLat").value);
+      const lon = parseFloat(document.getElementById("rfLon").value);
+      const alt = parseFloat(document.getElementById("rfAlt").value);
+      const az = parseFloat(document.getElementById("rfAz").value);
+      const el = parseFloat(document.getElementById("rfEl").value);
+      const hfov = parseFloat(document.getElementById("rfHfov").value);
+      const proj = document.getElementById("rfProj").value === "equirectangular" ? 1 : 0;
+
+      if (isNaN(lat) || isNaN(lon) || isNaN(alt) || isNaN(az) || isNaN(el)) {
+        alert("請先在表單中輸入有效的經緯度、高度與視角數值");
+        return;
+      }
+
+      renderModal.classList.remove("open");
+
+      if (typeof window.applyCameraParamsToGpu === "function") {
+        await window.applyCameraParamsToGpu({ lat, lon, alt, az, el, hfov, proj });
+      }
+    };
   }
   window.renderGpuCurrentView = () => applyGpuViewParams(true);
   document.getElementById("btnFlyToSelected").onclick = () => {

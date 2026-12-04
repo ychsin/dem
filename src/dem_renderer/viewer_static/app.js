@@ -656,6 +656,15 @@ window.getGpuViewParams = function() {
   return null;
 };
 
+window.applyCameraParamsToGpu = async function(p) {
+  if (!isGpuMode && btnToggleGpu) {
+    await btnToggleGpu.onclick();
+  }
+  if (gpuViewerInstance) {
+    await gpuViewerInstance.setCameraView(p);
+  }
+};
+
 const btnTogglePanel = document.getElementById("btnTogglePanel");
 const asideEl = document.querySelector("aside");
 if (btnTogglePanel && asideEl) {
