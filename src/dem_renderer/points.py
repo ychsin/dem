@@ -198,3 +198,58 @@ def project_visible_points(
 
     visible.sort(key=lambda x: (x["grade"], x["distance"]))
     return visible
+
+
+def extract_gpu_terrain_points(
+    points: List[Dict[str, Any]],
+    lat0: float,
+    lon0: float,
+    x0: float,
+    y0: float,
+    x1: float,
+    y1: float,
+    refraction_k: float = 0.13,
+) -> List[Dict[str, Any]]:
+    """Filter triangulation points inside GPU terrain ENU bounds and return compact ENU records."""
+    if not points:
+        return []
+
+    enu = LocalENU(lat0, lon0, refraction_k=refraction_k)
+    lats = np.array([float(p["lat"]) for p in points], dtype=np.float64)
+    lons = np.array([float(p["lon"]) for p in points], dtype=np.float64)
+    e, n, _ = enu.geodetic_to_enu(lats, lons, 0.0)
+
+    margin = 50.0
+    in_box = (e >= x0 + margin) & (e <= x1 - margin) & (n >= y0 + margin) & (n <= y1 - margin)
+    idxs = np.flatnonzero(in_box)
+    if len(idxs) == 0:
+        return []
+
+    out: List[Dict[str, Any]] = []
+    for idx in idxs:
+        pt = points[int(idx)]
+        raw_elev = pt.get("elev")
+        elev_val: float | None = None
+        if raw_elev is not None:
+            try:
+                fv = float(raw_elev)
+                if math.isfinite(fv):
+                    elev_val = round(fv, 1)
+            except Exception:
+                elev_val = None
+        out.append({
+            "name": pt["name"],
+            "grade": int(pt.get("grade", 9)),
+            "grade_label": pt.get("grade_label", "三角點"),
+            "number": pt.get("number", ""),
+            "status_code": pt.get("status_code", ""),
+            "lat": round(float(pt["lat"]), 6),
+            "lon": round(float(pt["lon"]), 6),
+            "elev": elev_val,
+            "e": round(float(e[idx]), 1),
+            "n": round(float(n[idx]), 1),
+        })
+
+    # Prioritize higher-grade and higher-elevation peaks for clean label placement
+    out.sort(key=lambda x: (x["grade"], -(x["elev"] if x["elev"] is not None else -9999.0)))
+    return out

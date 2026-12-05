@@ -10,7 +10,7 @@ from typing import Any, Dict, Optional, Tuple
 import numpy as np
 from PIL import Image
 
-from dem_renderer.dem.registry import DEMRegistry
+from dem_renderer.dem.registry import DEFAULT_DEM_RANGE_M, DEMRegistry, GPUTerrainConfig
 from dem_renderer.geo.enu import LocalENU
 from dem_renderer.geo.grid_builder import _build_single_layer
 from dem_renderer.imagery import OrthophotoSource
@@ -55,6 +55,7 @@ class GPUTerrainPackage:
     near_texture_rgb: Optional[np.ndarray] = None
     fg_bounds: Optional[Tuple[float, float, float, float]] = None
     fg_texture_rgb: Optional[np.ndarray] = None
+    refraction_k: float = 0.13
     _bytes_cache: Dict[str, bytes] = field(default_factory=dict, repr=False, compare=False)
 
     def height_bytes(self) -> bytes:
@@ -102,6 +103,7 @@ class GPUTerrainPackage:
         """Metadata JSON for WebGL shader setup."""
         out: Dict[str, Any] = {
             "scene_id": self.scene_id,
+            "radius_m": float((self.x1 - self.x0) * 0.5),
             "enu_origin": {"lat": self.lat0, "lon": self.lon0, "alt_msl": self.alt0},
             "cam_z_enu": self.cam_z_enu,
             "bounds": {
@@ -149,21 +151,33 @@ def build_gpu_terrain(
     registry: DEMRegistry,
     ortho_source: Optional[OrthophotoSource] = None,
     cache_dir: Optional[Path] = None,
-    radius_m: float = 45000.0,
-    res_m: float = 40.0,
-    tex_res_m: float = 22.5,
-    near_radius_m: float = 12000.0,
-    near_res_m: float = 20.0,
-    near_tex_res_m: float = 6.0,
-    fg_radius_m: float = 4000.0,
-    fg_tex_res_m: float = 2.0,
+    radius_m: Optional[float] = None,
+    res_m: Optional[float] = None,
+    tex_res_m: Optional[float] = None,
+    near_radius_m: Optional[float] = None,
+    near_res_m: Optional[float] = None,
+    near_tex_res_m: Optional[float] = None,
+    fg_radius_m: Optional[float] = None,
+    fg_tex_res_m: Optional[float] = None,
 ) -> GPUTerrainPackage:
     """Build or load cached 3-level nested clipmap GPU terrain package."""
+    gpu_cfg = getattr(registry, "gpu_terrain", None) or GPUTerrainConfig(radius_m=DEFAULT_DEM_RANGE_M)
+    eff_radius_m = float(radius_m if radius_m is not None else gpu_cfg.radius_m)
+    eff_res_m = float(res_m if res_m is not None else gpu_cfg.res_m)
+    eff_tex_res_m = float(tex_res_m if tex_res_m is not None else gpu_cfg.tex_res_m)
+    eff_near_radius_m = float(near_radius_m if near_radius_m is not None else gpu_cfg.near_radius_m)
+    eff_near_res_m = float(near_res_m if near_res_m is not None else gpu_cfg.near_res_m)
+    eff_near_tex_res_m = float(near_tex_res_m if near_tex_res_m is not None else gpu_cfg.near_tex_res_m)
+    eff_fg_radius_m = float(fg_radius_m if fg_radius_m is not None else gpu_cfg.fg_radius_m)
+    eff_fg_tex_res_m = float(fg_tex_res_m if fg_tex_res_m is not None else gpu_cfg.fg_tex_res_m)
+
+    r = float(np.ceil(max(15000.0, eff_radius_m) / 360.0) * 360.0)
+
     if cache_dir is not None:
         cache_path = cache_dir / f"{scene_id}.gpu_cache.npz"
         if cache_path.exists():
             try:
-                pkg = _load_cached_gpu_terrain(scene_id, cache_path, meta)
+                pkg = _load_cached_gpu_terrain(scene_id, cache_path, meta, expected_radius_m=r)
                 if pkg is not None:
                     return pkg
             except Exception:
@@ -178,10 +192,6 @@ def build_gpu_terrain(
     refraction_k = float(render.get("refraction_k", 0.13))
     enu = LocalENU(lat, lon, refraction_k=refraction_k)
 
-    max_dist = float(render.get("max_distance_m", radius_m))
-    r = min(radius_m, max(15000.0, max_dist))
-    r = float(np.ceil(r / 360.0) * 360.0)
-
     x0, y0 = -r, -r
     x1, y1 = r, r
 
@@ -195,9 +205,9 @@ def build_gpu_terrain(
         n_min=y0,
         e_max=x1,
         n_max=y1,
-        res_m=res_m,
+        res_m=eff_res_m,
         ortho_source=ortho_source,
-        tex_res_m=tex_res_m,
+        tex_res_m=eff_tex_res_m,
         max_tex_cells_per_axis=4096,
     )
 
@@ -210,7 +220,7 @@ def build_gpu_terrain(
         tex = np.full((grid.ny, grid.nx, 3), 128, dtype=np.uint8)
 
     # Near layer: native 20m DEM + 6m/px high-res orthophoto (±12 km)
-    r_near = float(np.ceil(min(near_radius_m, r * 0.5) / 120.0) * 120.0)
+    r_near = float(np.ceil(min(eff_near_radius_m, r * 0.5) / 120.0) * 120.0)
     nx0, ny0, nx1, ny1 = -r_near, -r_near, r_near, r_near
     grid_near = _build_single_layer(
         enu=enu,
@@ -219,9 +229,9 @@ def build_gpu_terrain(
         n_min=ny0,
         e_max=nx1,
         n_max=ny1,
-        res_m=near_res_m,
+        res_m=eff_near_res_m,
         ortho_source=ortho_source,
-        tex_res_m=near_tex_res_m,
+        tex_res_m=eff_near_tex_res_m,
         max_tex_cells_per_axis=4096,
     )
     near_h = grid_near.z_raw
@@ -234,40 +244,15 @@ def build_gpu_terrain(
     )
 
     # Foreground layer: 2.0m/px ultra-sharp orthophoto (±4 km = 8km x 8km)
-    r_fg = float(np.ceil(min(fg_radius_m, r_near * 0.5) / 100.0) * 100.0)
-    fx0, fy0 = -r_fg, -r_fg
-    fg_tex: Optional[np.ndarray] = None
-    fg_bounds: Optional[Tuple[float, float, float, float]] = None
-    if ortho_source is not None:
-        from rasterio.crs import CRS
-        from rasterio.transform import Affine
-        from rasterio.warp import transform_bounds
-        from dem_renderer.dem.base import BBoxWGS84
-
-        span_fg = 2.0 * r_fg
-        eff_fg_res = max(float(fg_tex_res_m), span_fg / 4096.0)
-        fg_nx = int(np.ceil(span_fg / eff_fg_res)) + 1
-        fg_ny = int(np.ceil(span_fg / eff_fg_res)) + 1
-        fg_x1_exact = fx0 + (fg_nx - 1) * eff_fg_res
-        fg_y1_exact = fy0 + (fg_ny - 1) * eff_fg_res
-        dst_crs = CRS.from_proj4(enu.ortho_proj4())
-        fg_transform = Affine(
-            eff_fg_res, 0.0, fx0 - 0.5 * eff_fg_res,
-            0.0, -eff_fg_res, fy0 + (fg_ny - 0.5) * eff_fg_res,
-        )
-        b_wgs = transform_bounds(
-            dst_crs, CRS.from_epsg(4326),
-            fx0, fy0, fg_x1_exact, fg_y1_exact, densify_pts=16,
-        )
-        fg_tex = ortho_source.sample_to_grid(
-            dst_shape=(fg_ny, fg_nx),
-            dst_transform=fg_transform,
-            dst_crs=dst_crs,
-            bbox_wgs84=BBoxWGS84(b_wgs[0], b_wgs[1], b_wgs[2], b_wgs[3]),
-            target_res_m=eff_fg_res,
-        )
-        if fg_tex is not None:
-            fg_bounds = (float(fx0), float(fy0), float(fg_x1_exact), float(fg_y1_exact))
+    r_fg = float(np.ceil(min(eff_fg_radius_m, r_near * 0.5) / 100.0) * 100.0)
+    fg_bounds, fg_tex = _sample_fg_orthophoto(
+        enu=enu,
+        ortho_source=ortho_source,
+        center_e=0.0,
+        center_n=0.0,
+        r_fg=r_fg,
+        fg_tex_res_m=eff_fg_tex_res_m,
+    )
 
     shading_meta = {
         "haze_distance_m": float(render.get("haze_distance_m", 110000.0)),
@@ -308,6 +293,7 @@ def build_gpu_terrain(
         near_texture_rgb=near_tex,
         fg_bounds=fg_bounds,
         fg_texture_rgb=fg_tex,
+        refraction_k=refraction_k,
     )
 
     if cache_dir is not None:
@@ -338,7 +324,12 @@ def build_gpu_terrain(
     return pkg
 
 
-def _load_cached_gpu_terrain(scene_id: str, cache_path: Path, meta: Dict[str, Any]) -> Optional[GPUTerrainPackage]:
+def _load_cached_gpu_terrain(
+    scene_id: str,
+    cache_path: Path,
+    meta: Dict[str, Any],
+    expected_radius_m: Optional[float] = None,
+) -> Optional[GPUTerrainPackage]:
     with np.load(cache_path, allow_pickle=False) as d:
         ver = int(d["version"][0]) if "version" in d else 1
         if ver < GPU_CACHE_VERSION:
@@ -346,6 +337,12 @@ def _load_cached_gpu_terrain(scene_id: str, cache_path: Path, meta: Dict[str, An
         h = d["height"]
         t = d["texture"]
         b = d["bounds"]
+        if t.shape[0] > 4096 or t.shape[1] > 4096:
+            return None
+        if expected_radius_m is not None:
+            cached_r = abs(float(b[0]))
+            if abs(cached_r - expected_radius_m) > 500.0:
+                return None
         near_bounds = tuple(float(v) for v in d["near_bounds"]) if "near_bounds" in d else None
         near_h = d["near_height"] if "near_height" in d else None
         near_t = d["near_texture"] if "near_texture" in d else None
@@ -392,4 +389,152 @@ def _load_cached_gpu_terrain(scene_id: str, cache_path: Path, meta: Dict[str, An
             near_texture_rgb=near_t,
             fg_bounds=fg_bounds,
             fg_texture_rgb=fg_t,
+            refraction_k=float(render.get("refraction_k", 0.13)),
         )
+
+
+def _clamp_patch_center(
+    center_e: float,
+    center_n: float,
+    half_span: float,
+    x0: float,
+    y0: float,
+    x1: float,
+    y1: float,
+) -> Tuple[float, float]:
+    """Clamp patch center so [center - half_span, center + half_span] stays inside far bounds."""
+    min_cx = x0 + half_span
+    max_cx = x1 - half_span
+    min_cy = y0 + half_span
+    max_cy = y1 - half_span
+    cx = 0.5 * (x0 + x1) if min_cx > max_cx else max(min_cx, min(max_cx, float(center_e)))
+    cy = 0.5 * (y0 + y1) if min_cy > max_cy else max(min_cy, min(max_cy, float(center_n)))
+    return cx, cy
+
+
+def _sample_fg_orthophoto(
+    enu: LocalENU,
+    ortho_source: Optional[OrthophotoSource],
+    center_e: float,
+    center_n: float,
+    r_fg: float,
+    fg_tex_res_m: float,
+) -> Tuple[Optional[Tuple[float, float, float, float]], Optional[np.ndarray]]:
+    """Sample a high-resolution foreground orthophoto patch centered at (center_e, center_n) in ENU."""
+    if ortho_source is None:
+        return None, None
+    from rasterio.crs import CRS
+    from rasterio.transform import Affine
+    from rasterio.warp import transform_bounds
+    from dem_renderer.dem.base import BBoxWGS84
+
+    fx0 = float(center_e - r_fg)
+    fy0 = float(center_n - r_fg)
+    span_fg = 2.0 * r_fg
+    eff_fg_res = max(float(fg_tex_res_m), span_fg / 4095.0)
+    fg_nx = min(4096, int(np.ceil(span_fg / eff_fg_res - 1e-9)) + 1)
+    fg_ny = min(4096, int(np.ceil(span_fg / eff_fg_res - 1e-9)) + 1)
+    fg_x1_exact = fx0 + (fg_nx - 1) * eff_fg_res
+    fg_y1_exact = fy0 + (fg_ny - 1) * eff_fg_res
+    dst_crs = CRS.from_proj4(enu.ortho_proj4())
+    fg_transform = Affine(
+        eff_fg_res, 0.0, fx0 - 0.5 * eff_fg_res,
+        0.0, -eff_fg_res, fy0 + (fg_ny - 0.5) * eff_fg_res,
+    )
+    b_wgs = transform_bounds(
+        dst_crs, CRS.from_epsg(4326),
+        fx0, fy0, fg_x1_exact, fg_y1_exact, densify_pts=16,
+    )
+    fg_tex = ortho_source.sample_to_grid(
+        dst_shape=(fg_ny, fg_nx),
+        dst_transform=fg_transform,
+        dst_crs=dst_crs,
+        bbox_wgs84=BBoxWGS84(b_wgs[0], b_wgs[1], b_wgs[2], b_wgs[3]),
+        target_res_m=eff_fg_res,
+    )
+    if fg_tex is None:
+        return None, None
+    return (fx0, fy0, float(fg_x1_exact), float(fg_y1_exact)), fg_tex
+
+
+def build_gpu_fg_patch(
+    pkg: GPUTerrainPackage,
+    center_e: float,
+    center_n: float,
+    registry: Optional[DEMRegistry] = None,
+    ortho_source: Optional[OrthophotoSource] = None,
+    fg_radius_m: Optional[float] = None,
+    fg_tex_res_m: Optional[float] = None,
+) -> Tuple[Optional[Tuple[float, float, float, float]], Optional[np.ndarray]]:
+    """Build a sliding foreground orthophoto patch in the existing package's ENU frame."""
+    gpu_cfg = getattr(registry, "gpu_terrain", None) if registry is not None else None
+    if gpu_cfg is None:
+        gpu_cfg = GPUTerrainConfig(radius_m=DEFAULT_DEM_RANGE_M)
+    far_half = 0.5 * min(pkg.x1 - pkg.x0, pkg.y1 - pkg.y0)
+    eff_near_r = float(np.ceil(min(gpu_cfg.near_radius_m, far_half * 0.5) / 120.0) * 120.0)
+    raw_fg_r = float(fg_radius_m if fg_radius_m is not None else gpu_cfg.fg_radius_m)
+    r_fg = float(np.ceil(min(raw_fg_r, eff_near_r * 0.5) / 100.0) * 100.0)
+    eff_fg_tex_res = float(fg_tex_res_m if fg_tex_res_m is not None else gpu_cfg.fg_tex_res_m)
+
+    cx, cy = _clamp_patch_center(center_e, center_n, r_fg, pkg.x0, pkg.y0, pkg.x1, pkg.y1)
+    cx = round(cx / 50.0) * 50.0
+    cy = round(cy / 50.0) * 50.0
+    cx, cy = _clamp_patch_center(cx, cy, r_fg, pkg.x0, pkg.y0, pkg.x1, pkg.y1)
+
+    enu = LocalENU(pkg.lat0, pkg.lon0, refraction_k=pkg.refraction_k)
+    src = ortho_source or OrthophotoSource.default()
+    return _sample_fg_orthophoto(
+        enu=enu,
+        ortho_source=src,
+        center_e=cx,
+        center_n=cy,
+        r_fg=r_fg,
+        fg_tex_res_m=eff_fg_tex_res,
+    )
+
+
+def build_gpu_near_patch(
+    pkg: GPUTerrainPackage,
+    center_e: float,
+    center_n: float,
+    registry: DEMRegistry,
+    ortho_source: Optional[OrthophotoSource] = None,
+    near_radius_m: Optional[float] = None,
+    near_res_m: Optional[float] = None,
+    near_tex_res_m: Optional[float] = None,
+) -> Tuple[Tuple[float, float, float, float], np.ndarray, Optional[np.ndarray]]:
+    """Build a sliding near-field DEM + high-res orthophoto patch in the existing package's ENU frame."""
+    gpu_cfg = getattr(registry, "gpu_terrain", None) or GPUTerrainConfig(radius_m=DEFAULT_DEM_RANGE_M)
+    far_half = 0.5 * min(pkg.x1 - pkg.x0, pkg.y1 - pkg.y0)
+    raw_near_r = float(near_radius_m if near_radius_m is not None else gpu_cfg.near_radius_m)
+    r_near = float(np.ceil(min(raw_near_r, far_half * 0.5) / 120.0) * 120.0)
+    eff_near_res = float(near_res_m if near_res_m is not None else gpu_cfg.near_res_m)
+    eff_near_tex_res = float(near_tex_res_m if near_tex_res_m is not None else gpu_cfg.near_tex_res_m)
+
+    cx, cy = _clamp_patch_center(center_e, center_n, r_near, pkg.x0, pkg.y0, pkg.x1, pkg.y1)
+    cx = round(cx / 120.0) * 120.0
+    cy = round(cy / 120.0) * 120.0
+    cx, cy = _clamp_patch_center(cx, cy, r_near, pkg.x0, pkg.y0, pkg.x1, pkg.y1)
+
+    nx0, ny0, nx1, ny1 = cx - r_near, cy - r_near, cx + r_near, cy + r_near
+    enu = LocalENU(pkg.lat0, pkg.lon0, refraction_k=pkg.refraction_k)
+    src = ortho_source or OrthophotoSource.default()
+    grid_near = _build_single_layer(
+        enu=enu,
+        registry=registry,
+        e_min=nx0,
+        n_min=ny0,
+        e_max=nx1,
+        n_max=ny1,
+        res_m=eff_near_res,
+        ortho_source=src,
+        tex_res_m=eff_near_tex_res,
+        max_tex_cells_per_axis=4096,
+    )
+    near_bounds = (
+        float(nx0),
+        float(ny0),
+        float(nx0 + (grid_near.nx - 1) * grid_near.dx),
+        float(ny0 + (grid_near.ny - 1) * grid_near.dy),
+    )
+    return near_bounds, grid_near.z_raw, grid_near.rgb_texture
