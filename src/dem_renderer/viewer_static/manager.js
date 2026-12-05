@@ -24,6 +24,7 @@
   let pollTimer = null;
   let lastJobState = "idle";
   let isReadonly = false;
+  let defaultRangeM = 75000;
 
   async function apiJson(url, opts) {
     const resp = await fetch(url, opts);
@@ -203,7 +204,7 @@
       proj: c.projection,
       lat: c.lat, lon: c.lon, alt: c.altitude_msl_m, altMode: "msl",
       az: c.azimuth_deg, el: c.elevation_deg, hfov: c.hfov_deg, vfov: c.vfov_deg,
-      w: info.width, h: info.height, maxDist: r.max_distance_m || 80000,
+      w: info.width, h: info.height, maxDist: r.max_distance_m || defaultRangeM,
       haze: r.haze_density ?? "",
     });
   };
@@ -218,7 +219,7 @@
           lat: c.lat, lon: c.lon, alt: c.altitude_msl_m, altMode: "msl",
           az: c.azimuth_deg, el: c.elevation_deg, hfov: c.hfov_deg, vfov: c.vfov_deg,
           proj: c.projection, scene_id: info.active_scene_id || "scene",
-          maxDist: info?.metadata?.render?.max_distance_m || 80000,
+          maxDist: info?.metadata?.render?.max_distance_m || defaultRangeM,
         };
       }
     }
@@ -231,7 +232,7 @@
     const cleanEl = Number(Math.max(-89.9, Math.min(89.9, p.el)).toFixed(1));
     const cleanHfov = Math.max(5, Math.min(170, Math.round(p.hfov)));
     const cleanVfov = Math.max(5, Math.min(170, Math.round(p.vfov || (cleanHfov * 9 / 16))));
-    const cleanMaxDist = Math.round(Math.max(1000, Math.min(250000, p.maxDist || 80000)));
+    const cleanMaxDist = Math.round(Math.max(1000, Math.min(250000, p.maxDist || defaultRangeM)));
 
     const azStr = Math.round(cleanAz);
     const elStr = Math.round(cleanEl);
@@ -254,6 +255,7 @@
       w: 1920,
       h: 1080,
       maxDist: cleanMaxDist,
+      haze: p.haze != null && !isNaN(p.haze) ? Number(Number(p.haze).toFixed(2)) : "",
       water: true,
     });
 
@@ -280,18 +282,43 @@
   if (btnFillGpu) {
     btnFillGpu.onclick = () => applyGpuViewParams(false);
   }
+  function getRenderFormParams() {
+    const lat = parseFloat(document.getElementById("rfLat").value);
+    const lon = parseFloat(document.getElementById("rfLon").value);
+    const alt = parseFloat(document.getElementById("rfAlt").value);
+    const altMode = document.getElementById("rfAltMode")?.value || "msl";
+    const az = parseFloat(document.getElementById("rfAz").value);
+    const el = parseFloat(document.getElementById("rfEl").value);
+    const hfov = parseFloat(document.getElementById("rfHfov").value);
+    const proj = document.getElementById("rfProj").value === "equirectangular" ? 1 : 0;
+    const maxDistRaw = document.getElementById("rfMaxDist")?.value;
+    const maxDist = maxDistRaw !== "" && maxDistRaw != null ? parseFloat(maxDistRaw) : null;
+    const hazeRaw = document.getElementById("rfHaze")?.value;
+    const haze = hazeRaw !== "" && hazeRaw != null ? parseFloat(hazeRaw) : null;
+
+    if (isNaN(lat) || isNaN(lon) || isNaN(alt) || isNaN(az) || isNaN(el)) {
+      return null;
+    }
+    return {
+      lat,
+      lon,
+      alt,
+      altMode,
+      az,
+      el,
+      hfov: isNaN(hfov) ? 65 : hfov,
+      proj,
+      maxDist: maxDist != null && !isNaN(maxDist) ? maxDist : null,
+      haze: haze != null && !isNaN(haze) ? haze : null,
+    };
+  }
+  window.getRenderFormParams = getRenderFormParams;
+
   const btnApplyFormToGpu = document.getElementById("btnApplyFormToGpu");
   if (btnApplyFormToGpu) {
     btnApplyFormToGpu.onclick = async () => {
-      const lat = parseFloat(document.getElementById("rfLat").value);
-      const lon = parseFloat(document.getElementById("rfLon").value);
-      const alt = parseFloat(document.getElementById("rfAlt").value);
-      const az = parseFloat(document.getElementById("rfAz").value);
-      const el = parseFloat(document.getElementById("rfEl").value);
-      const hfov = parseFloat(document.getElementById("rfHfov").value);
-      const proj = document.getElementById("rfProj").value === "equirectangular" ? 1 : 0;
-
-      if (isNaN(lat) || isNaN(lon) || isNaN(alt) || isNaN(az) || isNaN(el)) {
+      const params = getRenderFormParams();
+      if (!params) {
         alert("請先在表單中輸入有效的經緯度、高度與視角數值");
         return;
       }
@@ -299,7 +326,7 @@
       renderModal.classList.remove("open");
 
       if (typeof window.applyCameraParamsToGpu === "function") {
-        await window.applyCameraParamsToGpu({ lat, lon, alt, az, el, hfov, proj });
+        await window.applyCameraParamsToGpu(params);
       }
     };
   }
@@ -360,6 +387,16 @@
 
   window.addEventListener("dem-scene-loaded", (ev) => {
     applyReadonlyUI(ev.detail?.readonly);
+    if (ev.detail?.default_range_m != null) {
+      const cfgRange = Math.round(Number(ev.detail.default_range_m));
+      if (Number.isFinite(cfgRange) && cfgRange >= 500) {
+        const rfMaxDist = document.getElementById("rfMaxDist");
+        if (rfMaxDist && Number(rfMaxDist.value) === defaultRangeM) {
+          rfMaxDist.value = cfgRange;
+        }
+        defaultRangeM = cfgRange;
+      }
+    }
     refreshScenes();
   });
 

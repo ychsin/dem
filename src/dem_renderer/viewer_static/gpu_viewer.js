@@ -5,10 +5,27 @@
  */
 
 class GPUViewer {
-  constructor(canvas, hudElement) {
+  constructor(canvas, hudElement, overlayCanvas = null) {
     this.canvas = canvas;
     this.hud = hudElement;
-    this.gl = canvas.getContext("webgl2", { alpha: false, antialias: false, depth: false, powerPreference: "high-performance" });
+    if (!overlayCanvas && typeof document !== "undefined") {
+      overlayCanvas = document.getElementById("gpuOverlayCanvas");
+      if (!overlayCanvas && canvas && canvas.parentElement) {
+        overlayCanvas = document.createElement("canvas");
+        overlayCanvas.id = "gpuOverlayCanvas";
+        overlayCanvas.style.cssText = "position:absolute;inset:0;width:100%;height:100%;z-index:3;pointer-events:none;";
+        canvas.parentElement.appendChild(overlayCanvas);
+      }
+    }
+    this.overlayCanvas = overlayCanvas;
+    this.overlayCtx = overlayCanvas ? overlayCanvas.getContext("2d") : null;
+    this.gl = canvas.getContext("webgl2", {
+      alpha: false,
+      antialias: false,
+      depth: false,
+      preserveDrawingBuffer: true,
+      powerPreference: "high-performance",
+    });
     if (!this.gl) {
       throw new Error("WebGL 2.0 is not supported on this browser/GPU.");
     }
@@ -21,12 +38,34 @@ class GPUViewer {
     this.nearOrthoTex = null;
     this.fgOrthoTex = null;
     this.anisoExt = null;
+    this.maxTexSize = this.gl.getParameter(this.gl.MAX_TEXTURE_SIZE) || 4096;
+    this.qualityMode = "auto";
+    this.autoScale = 1.0;
+    this.isLoadingTerrain = false;
+    this.loadingBanner = "";
+    this.autoStreamEnabled = true;
+    this.isStreamingPatch = false;
+    this.streamStatusText = "";
+    this._lastCamMoveTime = 0;
+    this._lastStreamCheckTime = 0;
+    this._lastStreamFailureTime = 0;
+    this.farHeightData = null;
+    this.nearHeightData = null;
 
     this.meta = null;
     this.isRunning = false;
+    this.isIdle = false;
+    this.needsRender = true;
+    this._rafId = null;
+    this._idleTimeoutMs = 500;
+    this._lastActiveTime = performance.now();
+    this._lastClientW = 0;
+    this._lastClientH = 0;
+    this._lastMetaNotify = 0;
     this.fps = 60;
     this.lastFrameTime = performance.now();
     this.frameCount = 0;
+    this._activeTimeMs = 0;
     this.lastFpsUpdate = performance.now();
 
     this.camPos = [0.0, 0.0, 3860.0];
@@ -42,6 +81,14 @@ class GPUViewer {
     this.moveSpeed = 480.0;
 
     this.peaks = [];
+    this.showPoints = true;
+    this.enabledGrades = new Set([1, 2, 3, 4, 5]);
+    this.includeLost = false;
+    this.hoverMouse = null;
+    this._hoveredPeakKey = "";
+    this._lastOverlayKey = "";
+    this._visibleScreenPoints = [];
+
     this.initShaders();
     this.initQuad();
     this.initControls();
@@ -79,6 +126,8 @@ class GPUViewer {
     uniform int u_has_fg_ortho;
     uniform vec2 u_z_bounds;
     uniform float u_r_eff;
+    uniform float u_step_factor;
+    uniform int u_max_steps;
 
     uniform float u_haze_distance;
     uniform float u_haze_density;
@@ -208,8 +257,8 @@ class GPUViewer {
       float tPrev = t;
       float tHit = tExit;
 
-      for (int i = 0; i < 320; i++) {
-        if (t > tExit) break;
+      for (int i = 0; i < 420; i++) {
+        if (i >= u_max_steps || t > tExit) break;
         vec3 p = ro + t * rd;
         float r2 = p.x * p.x + p.y * p.y;
         float elevCurv = sampleHeightAt(p.xy) - r2 / (2.0 * u_r_eff);
@@ -230,7 +279,7 @@ class GPUViewer {
           break;
         }
         tPrev = t;
-        float stepSize = max(6.0, t * 0.018);
+        float stepSize = max(6.0, t * u_step_factor);
         t += stepSize;
       }
 
@@ -302,12 +351,51 @@ class GPUViewer {
     gl.vertexAttribPointer(posLoc, 2, gl.FLOAT, false, 0, 0);
   }
 
+  hasActiveMovementKeys() {
+    const k = this.keys;
+    return !!(
+      k["w"] || k["s"] || k["a"] || k["d"] || k["e"] || k["q"] || k["c"] || k[" "] ||
+      k["arrowup"] || k["arrowdown"] || k["arrowleft"] || k["arrowright"]
+    );
+  }
+
+  requestRender(markActivity = true) {
+    this.needsRender = true;
+    const now = performance.now();
+    if (markActivity) {
+      this._lastActiveTime = now;
+    }
+    if (this.isRunning && this._rafId === null) {
+      this.isIdle = false;
+      this.lastFrameTime = now;
+      this.lastFpsUpdate = now;
+      this.frameCount = 0;
+      this._activeTimeMs = 0;
+      this._rafId = requestAnimationFrame(() => this.renderLoop());
+    }
+  }
+
   initControls() {
+    const isTypingTarget = (el) => {
+      if (!el || !el.tagName) return false;
+      const tag = el.tagName.toLowerCase();
+      return tag === "input" || tag === "textarea" || tag === "select" || el.isContentEditable;
+    };
+
     window.addEventListener("keydown", (e) => {
-      this.keys[e.key.toLowerCase()] = true;
+      if (isTypingTarget(e.target)) return;
+      const key = e.key.toLowerCase();
+      this.keys[key] = true;
+      if (this.hasActiveMovementKeys()) {
+        this.requestRender(true);
+      }
     });
     window.addEventListener("keyup", (e) => {
       this.keys[e.key.toLowerCase()] = false;
+    });
+    window.addEventListener("blur", () => {
+      this.keys = {};
+      this.isDragging = false;
     });
 
     this.canvas.addEventListener("mousedown", (e) => {
@@ -315,6 +403,7 @@ class GPUViewer {
         this.isDragging = true;
         this.lastMouseX = e.clientX;
         this.lastMouseY = e.clientY;
+        this.requestRender(true);
       }
     });
 
@@ -330,17 +419,60 @@ class GPUViewer {
       this.elevation -= dy * sensitivity;
       const elLimit = 85.0 * (Math.PI / 180.0);
       this.elevation = Math.max(-elLimit, Math.min(elLimit, this.elevation));
+      this.requestRender(true);
     });
 
     window.addEventListener("mouseup", () => {
       this.isDragging = false;
     });
 
+    this.canvas.addEventListener("mousemove", (e) => {
+      if (this.isDragging) return;
+      const rect = this.canvas.getBoundingClientRect();
+      this.hoverMouse = { x: e.clientX - rect.left, y: e.clientY - rect.top };
+      this.updateHoverHighlight();
+    });
+
+    this.canvas.addEventListener("mouseleave", () => {
+      this.hoverMouse = null;
+      this.updateHoverHighlight();
+    });
+
     this.canvas.addEventListener("wheel", (e) => {
       e.preventDefault();
       const zoomFactor = e.deltaY > 0 ? 1.08 : 0.92;
       this.hfov = Math.max(10.0 * (Math.PI / 180.0), Math.min(115.0 * (Math.PI / 180.0), this.hfov * zoomFactor));
+      this.requestRender(true);
     }, { passive: false });
+
+    window.addEventListener("resize", () => {
+      if (this.isRunning) this.requestRender(true);
+    });
+    if (typeof ResizeObserver !== "undefined" && this.canvas) {
+      this._resizeObs = new ResizeObserver(() => {
+        if (this.isRunning) this.requestRender(true);
+      });
+      this._resizeObs.observe(this.canvas);
+    }
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", () => {
+        if (!document.hidden && this.isRunning) {
+          this.requestRender(false);
+        }
+      });
+    }
+  }
+
+  ensureGlExtensions() {
+    if (this._glExtReady) return;
+    const gl = this.gl;
+    gl.getExtension("OES_texture_float_linear");
+    gl.getExtension("EXT_color_buffer_float");
+    this.anisoExt =
+      gl.getExtension("EXT_texture_filter_anisotropic") ||
+      gl.getExtension("MOZ_EXT_texture_filter_anisotropic") ||
+      gl.getExtension("WEBKIT_EXT_texture_filter_anisotropic");
+    this._glExtReady = true;
   }
 
   async loadScene() {
@@ -353,32 +485,24 @@ class GPUViewer {
       throw new Error(msg);
     }
     const meta = await metaResp.json();
-    this.meta = meta;
+    this.ensureGlExtensions();
+
+    this.updateHUD("載入多層高解析 DEM 與航照圖磚 (2m/6m/22.5m)...");
+    const assets = await this.fetchTerrainAssets(meta);
 
     const cam = meta.camera || {};
     this.azimuth = (cam.azimuth_deg || 185.0) * (Math.PI / 180.0);
     this.elevation = (cam.elevation_deg || 0.0) * (Math.PI / 180.0);
     this.hfov = (cam.hfov_deg || 65.0) * (Math.PI / 180.0);
-    this.camPos = [0.0, 0.0, cam.altitude_msl_m || 3860.0];
     this.projection = cam.projection === "equirectangular" ? 1 : 0;
-    this.peaks = meta.points || [];
 
-    const gl = this.gl;
-    gl.getExtension("OES_texture_float_linear");
-    gl.getExtension("EXT_color_buffer_float");
-    this.anisoExt =
-      gl.getExtension("EXT_texture_filter_anisotropic") ||
-      gl.getExtension("MOZ_EXT_texture_filter_anisotropic") ||
-      gl.getExtension("WEBKIT_EXT_texture_filter_anisotropic");
-
-    await this.reloadTexturesAndHeight();
+    this.commitTerrainAssets(meta, assets, [0.0, 0.0, cam.altitude_msl_m || 3860.0]);
 
     this.isRunning = true;
-    this.renderLoop();
+    this.requestRender(true);
   }
 
-  async reloadTexturesAndHeight() {
-    const meta = this.meta;
+  async fetchTerrainAssets(meta) {
     const ts = Date.now();
     const loadImage = (url) => new Promise((resolve, reject) => {
       const im = new Image();
@@ -387,7 +511,6 @@ class GPUViewer {
       im.src = url;
     });
 
-    this.updateHUD("載入多層高解析 DEM 與航照圖磚 (2m/6m/22.5m)...");
     const tasks = [
       fetch(`/api/gpu/height.bin?_t=${ts}`).then((r) => {
         if (!r.ok) throw new Error(`載入高程資料失敗: HTTP ${r.status}`);
@@ -406,24 +529,74 @@ class GPUViewer {
     ];
 
     const [hBuf, farImg, nearHBuf, nearImg, fgImg] = await Promise.all(tasks);
+    return {
+      farHeightData: new Float32Array(hBuf),
+      nearHeightData: nearHBuf ? new Float32Array(nearHBuf) : null,
+      farImg,
+      nearImg,
+      fgImg,
+    };
+  }
 
-    this.heightTex = this.uploadHeightTexture(new Float32Array(hBuf), meta.bounds.nx, meta.bounds.ny);
-    this.nearHeightTex = nearHBuf
-      ? this.uploadHeightTexture(new Float32Array(nearHBuf), meta.near_bounds.nx, meta.near_bounds.ny)
+  commitTerrainAssets(meta, assets, newCamPos = null) {
+    const gl = this.gl;
+    [this.heightTex, this.nearHeightTex, this.orthoTex, this.nearOrthoTex, this.fgOrthoTex].forEach((t) => {
+      if (t) gl.deleteTexture(t);
+    });
+
+    this.farHeightData = assets.farHeightData;
+    this.nearHeightData = assets.nearHeightData;
+    this.heightTex = this.uploadHeightTexture(this.farHeightData, meta.bounds.nx, meta.bounds.ny);
+    this.nearHeightTex = this.nearHeightData
+      ? this.uploadHeightTexture(this.nearHeightData, meta.near_bounds.nx, meta.near_bounds.ny)
       : null;
 
-    this.orthoTex = this.uploadOrthoTexture(farImg);
-    this.nearOrthoTex = nearImg ? this.uploadOrthoTexture(nearImg) : null;
-    this.fgOrthoTex = fgImg ? this.uploadOrthoTexture(fgImg) : null;
+    this.orthoTex = this.uploadOrthoTexture(assets.farImg);
+    this.nearOrthoTex = assets.nearImg ? this.uploadOrthoTexture(assets.nearImg) : null;
+    this.fgOrthoTex = assets.fgImg ? this.uploadOrthoTexture(assets.fgImg) : null;
+
+    this.meta = meta;
+    if (this._defaultHazeDensity == null && meta.shading && meta.shading.haze_density != null) {
+      this._defaultHazeDensity = Number(meta.shading.haze_density);
+    }
+    this.peaks = meta.points || [];
+    if (newCamPos) {
+      this.camPos[0] = newCamPos[0];
+      this.camPos[1] = newCamPos[1];
+      this.camPos[2] = newCamPos[2];
+    }
+    this._lastOverlayKey = "";
+    this.renderOverlay(true);
+    this.requestRender(true);
+    this.notifyMetaBox(true);
   }
 
   uploadHeightTexture(floatData, nx, ny) {
     const gl = this.gl;
+    let srcData = floatData;
+    let outNx = nx;
+    let outNy = ny;
+    const limit = this.maxTexSize || 4096;
+    if (nx > limit || ny > limit) {
+      const scale = Math.min(limit / nx, limit / ny);
+      outNx = Math.max(2, Math.floor(nx * scale));
+      outNy = Math.max(2, Math.floor(ny * scale));
+      srcData = new Float32Array(outNx * outNy);
+      for (let y = 0; y < outNy; y++) {
+        const sy = Math.min(ny - 1, Math.round((y * (ny - 1)) / (outNy - 1)));
+        const dstRow = y * outNx;
+        const srcRow = sy * nx;
+        for (let x = 0; x < outNx; x++) {
+          const sx = Math.min(nx - 1, Math.round((x * (nx - 1)) / (outNx - 1)));
+          srcData[dstRow + x] = floatData[srcRow + sx];
+        }
+      }
+    }
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
     const tex = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D, tex);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.R32F, nx, ny, 0, gl.RED, gl.FLOAT, floatData);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.R32F, outNx, outNy, 0, gl.RED, gl.FLOAT, srcData);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
@@ -433,11 +606,24 @@ class GPUViewer {
 
   uploadOrthoTexture(img) {
     const gl = this.gl;
+    let source = img;
+    const limit = this.maxTexSize || 4096;
+    if (img.width > limit || img.height > limit) {
+      const scale = Math.min(limit / img.width, limit / img.height);
+      const c = document.createElement("canvas");
+      c.width = Math.max(1, Math.floor(img.width * scale));
+      c.height = Math.max(1, Math.floor(img.height * scale));
+      const c2d = c.getContext("2d");
+      if (c2d) {
+        c2d.drawImage(img, 0, 0, c.width, c.height);
+        source = c;
+      }
+    }
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
     const tex = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D, tex);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, gl.RGB, gl.UNSIGNED_BYTE, img);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, gl.RGB, gl.UNSIGNED_BYTE, source);
     gl.generateMipmap(gl.TEXTURE_2D);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
@@ -460,55 +646,301 @@ class GPUViewer {
     const rX = Math.cos(this.azimuth);
     const rY = -Math.sin(this.azimuth);
 
+    let movedHoriz = false;
     if (this.keys["w"] || this.keys["arrowup"]) {
       this.camPos[0] += fX * moveDist;
       this.camPos[1] += fY * moveDist;
+      movedHoriz = true;
     }
     if (this.keys["s"] || this.keys["arrowdown"]) {
       this.camPos[0] -= fX * moveDist;
       this.camPos[1] -= fY * moveDist;
+      movedHoriz = true;
     }
     if (this.keys["a"] || this.keys["arrowleft"]) {
       this.camPos[0] -= rX * moveDist;
       this.camPos[1] -= rY * moveDist;
+      movedHoriz = true;
     }
     if (this.keys["d"] || this.keys["arrowright"]) {
       this.camPos[0] += rX * moveDist;
       this.camPos[1] += rY * moveDist;
+      movedHoriz = true;
+    }
+    let moved = movedHoriz;
+    if (movedHoriz) {
+      this._lastCamMoveTime = performance.now();
     }
     if (this.keys["e"] || this.keys[" "]) {
       this.camPos[2] += moveDist;
+      moved = true;
     }
     if (this.keys["q"] || this.keys["c"]) {
       this.camPos[2] -= moveDist;
+      moved = true;
     }
+    return moved;
   }
 
   renderLoop() {
+    this._rafId = null;
     if (!this.isRunning) return;
 
     const now = performance.now();
     const dt = Math.min(0.1, (now - this.lastFrameTime) / 1000.0);
     this.lastFrameTime = now;
 
-    this.frameCount++;
+    const moved = this.updateMovement(dt);
+    if (moved) {
+      this.needsRender = true;
+      this._lastActiveTime = now;
+    }
+
+    if (this.canvas.clientWidth !== this._lastClientW || this.canvas.clientHeight !== this._lastClientH) {
+      this._lastClientW = this.canvas.clientWidth;
+      this._lastClientH = this.canvas.clientHeight;
+      this.needsRender = true;
+    }
+
+    this.maybeStreamNearPatches(now);
+
+    const wasDirty = this.needsRender;
+    if (wasDirty) {
+      this.renderFrame();
+      this.renderOverlay(false);
+      this.needsRender = false;
+      this.notifyMetaBox(false);
+    }
+
+    const activeInteraction = this.isDragging || this.hasActiveMovementKeys() || moved;
+    if (wasDirty && activeInteraction) {
+      this.frameCount++;
+      this._activeTimeMs += dt * 1000.0;
+    }
+
     if (now - this.lastFpsUpdate >= 500) {
-      this.fps = Math.round((this.frameCount * 1000.0) / (now - this.lastFpsUpdate));
-      this.frameCount = 0;
+      if (this._activeTimeMs >= 350 && this.frameCount > 0) {
+        this.fps = Math.min(120, Math.round((this.frameCount * 1000.0) / this._activeTimeMs));
+        if (this.qualityMode === "auto") {
+          if (this.fps < 24 && this.autoScale > 0.55) {
+            this.autoScale = Math.max(0.55, Number((this.autoScale - 0.15).toFixed(2)));
+            this.needsRender = true;
+          } else if (this.fps >= 48 && this.autoScale < 1.0) {
+            this.autoScale = Math.min(1.0, Number((this.autoScale + 0.1).toFixed(2)));
+            this.needsRender = true;
+          }
+        }
+        this.frameCount = 0;
+        this._activeTimeMs = 0;
+      }
       this.lastFpsUpdate = now;
       this.updateHUD();
     }
 
-    this.updateMovement(dt);
-    this.renderFrame();
-    requestAnimationFrame(() => this.renderLoop());
+    const keepAwake =
+      this.isDragging ||
+      this.hasActiveMovementKeys() ||
+      this.needsRender ||
+      (now - this._lastActiveTime) < this._idleTimeoutMs;
+
+    if (keepAwake) {
+      this._rafId = requestAnimationFrame(() => this.renderLoop());
+    } else {
+      // One last check after camera has settled for >= 500ms so debounced patch stream fires cleanly
+      this._lastStreamCheckTime = 0;
+      this.maybeStreamNearPatches(now);
+      this.isIdle = true;
+      this.updateHUD();
+      this.notifyMetaBox(true);
+    }
+  }
+
+  notifyMetaBox(force = false) {
+    if (typeof window === "undefined" || typeof window.updateGpuMetaBox !== "function") return;
+    if (!this.meta) return;
+    const now = performance.now();
+    if (!force && now - this._lastMetaNotify < 100) return;
+    this._lastMetaNotify = now;
+
+    const p = this.getCurrentViewParams();
+    if (!p) return;
+    const ground = this.farHeightData ? this.sampleHeightAt(this.camPos[0], this.camPos[1]) : NaN;
+    const agl = Number.isFinite(ground) ? (this.camPos[2] - ground) : NaN;
+    const qMap = { auto: "自動", high: "高", perf: "效能" };
+    window.updateGpuMetaBox({
+      ...p,
+      isIdle: this.isIdle,
+      fps: this.fps,
+      renderW: this.canvas ? this.canvas.width : 0,
+      renderH: this.canvas ? this.canvas.height : 0,
+      qualityLabel: qMap[this.qualityMode] || this.qualityMode,
+      agl,
+      radiusKm: this.getRadiusKm(),
+      offsetKm: Math.hypot(this.camPos[0], this.camPos[1]) / 1000.0,
+      visiblePeaks: this._visibleScreenPoints ? this._visibleScreenPoints.length : 0,
+      totalPeaks: this.peaks ? this.peaks.length : 0,
+    });
+  }
+
+  maybeStreamNearPatches(now) {
+    if (!this.autoStreamEnabled || this.isLoadingTerrain || this.isStreamingPatch) return;
+    if (!this.meta || !this.meta.bounds) return;
+    if (now - this._lastStreamFailureTime < 4000) return;
+    if (now - this._lastStreamCheckTime < 250) return;
+    this._lastStreamCheckTime = now;
+
+    const b = this.meta.bounds;
+    const clampCenter = (e, n, half) => {
+      const minX = b.x0 + half, maxX = b.x1 - half;
+      const minY = b.y0 + half, maxY = b.y1 - half;
+      return [
+        minX > maxX ? 0.5 * (b.x0 + b.x1) : Math.max(minX, Math.min(maxX, e)),
+        minY > maxY ? 0.5 * (b.y0 + b.y1) : Math.max(minY, Math.min(maxY, n)),
+      ];
+    };
+
+    let needFg = false;
+    let urgentFg = false;
+    const fb = this.meta.fg_bounds;
+    if (fb) {
+      const fgHalf = 0.5 * Math.min(fb.x1 - fb.x0, fb.y1 - fb.y0);
+      const fgCx = 0.5 * (fb.x0 + fb.x1);
+      const fgCy = 0.5 * (fb.y0 + fb.y1);
+      const [tx, ty] = clampCenter(this.camPos[0], this.camPos[1], fgHalf);
+      const distFg = Math.hypot(tx - fgCx, ty - fgCy);
+      if (distFg > Math.max(1200, fgHalf * 0.45)) needFg = true;
+      if (distFg > Math.max(2200, fgHalf * 0.78)) urgentFg = true;
+    }
+
+    let needNear = false;
+    let urgentNear = false;
+    const nb = this.meta.near_bounds;
+    if (nb) {
+      const nearHalf = 0.5 * Math.min(nb.x1 - nb.x0, nb.y1 - nb.y0);
+      const nearCx = 0.5 * (nb.x0 + nb.x1);
+      const nearCy = 0.5 * (nb.y0 + nb.y1);
+      const [tx, ty] = clampCenter(this.camPos[0], this.camPos[1], nearHalf);
+      const distNear = Math.hypot(tx - nearCx, ty - nearCy);
+      if (distNear > Math.max(4500, nearHalf * 0.45)) needNear = true;
+      if (distNear > Math.max(8500, nearHalf * 0.78)) urgentNear = true;
+    }
+
+    if (!needFg && !needNear) return;
+    const stillMoving = (now - this._lastCamMoveTime) < 350;
+    if (stillMoving && !urgentFg && !urgentNear) return;
+
+    this.streamNearPatches(this.camPos[0], this.camPos[1], needFg, needNear);
+  }
+
+  async streamNearPatches(centerE, centerN, updateFg, updateNear) {
+    if (this.isStreamingPatch || this.isLoadingTerrain || !this.meta) return;
+    const originBefore = this.meta.enu_origin
+      ? { lat: this.meta.enu_origin.lat, lon: this.meta.enu_origin.lon }
+      : null;
+    const sameOrigin = () => {
+      if (!this.meta || !this.meta.enu_origin || !originBefore) return false;
+      return (
+        Math.abs(this.meta.enu_origin.lat - originBefore.lat) < 1e-4 &&
+        Math.abs(this.meta.enu_origin.lon - originBefore.lon) < 1e-4
+      );
+    };
+
+    this.isStreamingPatch = true;
+    this.streamStatusText = updateNear ? "🛰️ 背景更新近景 DEM/航照..." : "🛰️ 背景更新前景航照...";
+    this.updateHUD();
+
+    try {
+      const resp = await fetch("/api/gpu/stream_patch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          center_e: centerE,
+          center_n: centerN,
+          update_fg: updateFg,
+          update_near: updateNear,
+          origin_lat: originBefore ? originBefore.lat : null,
+          origin_lon: originBefore ? originBefore.lon : null,
+        }),
+      });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const data = await resp.json();
+      if (!data.ok || data.stale || !data.patch_id || !sameOrigin() || this.isLoadingTerrain) {
+        return;
+      }
+
+      const loadImage = (url) => new Promise((resolve, reject) => {
+        const im = new Image();
+        im.onload = () => resolve(im);
+        im.onerror = reject;
+        im.src = url;
+      });
+      const base = `/api/gpu/patch/${encodeURIComponent(data.patch_id)}`;
+      const [fgImg, nearImg, nearHBuf] = await Promise.all([
+        data.fg_bounds ? loadImage(`${base}/fg_texture.jpg`).catch(() => null) : Promise.resolve(null),
+        data.near_bounds && data.near_bounds.tex_nx
+          ? loadImage(`${base}/near_texture.jpg`).catch(() => null)
+          : Promise.resolve(null),
+        data.near_bounds && data.near_bounds.nx
+          ? fetch(`${base}/near_height.bin`).then((r) => (r.ok ? r.arrayBuffer() : null)).catch(() => null)
+          : Promise.resolve(null),
+      ]);
+
+      if (!sameOrigin() || this.isLoadingTerrain) return;
+
+      const gl = this.gl;
+      let patchApplied = false;
+      if (fgImg && data.fg_bounds) {
+        if (this.fgOrthoTex) gl.deleteTexture(this.fgOrthoTex);
+        this.fgOrthoTex = this.uploadOrthoTexture(fgImg);
+        this.meta.fg_bounds = data.fg_bounds;
+        patchApplied = true;
+      }
+      if (data.near_bounds && nearHBuf) {
+        if (this.nearHeightTex) gl.deleteTexture(this.nearHeightTex);
+        this.nearHeightData = new Float32Array(nearHBuf);
+        this.nearHeightTex = this.uploadHeightTexture(this.nearHeightData, data.near_bounds.nx, data.near_bounds.ny);
+        if (nearImg) {
+          if (this.nearOrthoTex) gl.deleteTexture(this.nearOrthoTex);
+          this.nearOrthoTex = this.uploadOrthoTexture(nearImg);
+        }
+        this.meta.near_bounds = data.near_bounds;
+        this._lastOverlayKey = "";
+        this.renderOverlay(true);
+        patchApplied = true;
+      }
+      if (patchApplied) {
+        // Wake GPU for a single frame to present freshly streamed high-res tiles, then return to idle
+        this.requestRender(false);
+      }
+    } catch (err) {
+      this._lastStreamFailureTime = performance.now();
+      console.warn("背景更新近景圖磚失敗:", err);
+    } finally {
+      this.isStreamingPatch = false;
+      this.streamStatusText = "";
+      this.updateHUD();
+    }
   }
 
   renderFrame() {
     const gl = this.gl;
-    const dpr = Math.min(window.devicePixelRatio || 1, 2.0);
-    const w = Math.max(1, Math.round(this.canvas.clientWidth * dpr));
-    const h = Math.max(1, Math.round(this.canvas.clientHeight * dpr));
+    const rawDpr = window.devicePixelRatio || 1;
+    let renderScale = Math.min(rawDpr, 2.0);
+    let stepFactor = 0.018;
+    let maxSteps = 420;
+    if (this.qualityMode === "perf") {
+      renderScale = Math.min(rawDpr, 1.0) * 0.7;
+      stepFactor = 0.022;
+      maxSteps = 360;
+    } else if (this.qualityMode === "auto") {
+      renderScale = Math.min(rawDpr, 1.75) * this.autoScale;
+      if (this.autoScale <= 0.7) {
+        stepFactor = 0.021;
+        maxSteps = 380;
+      }
+    }
+    const w = Math.max(1, Math.round(this.canvas.clientWidth * renderScale));
+    const h = Math.max(1, Math.round(this.canvas.clientHeight * renderScale));
     if (this.canvas.width !== w || this.canvas.height !== h) {
       this.canvas.width = w;
       this.canvas.height = h;
@@ -523,6 +955,8 @@ class GPUViewer {
     gl.uniform1f(gl.getUniformLocation(this.program, "u_hfov"), this.hfov);
     gl.uniform1f(gl.getUniformLocation(this.program, "u_aspect"), w / Math.max(1, h));
     gl.uniform1i(gl.getUniformLocation(this.program, "u_projection"), this.projection);
+    gl.uniform1f(gl.getUniformLocation(this.program, "u_step_factor"), stepFactor);
+    gl.uniform1i(gl.getUniformLocation(this.program, "u_max_steps"), maxSteps);
 
     const b = this.meta.bounds;
     gl.uniform4f(gl.getUniformLocation(this.program, "u_bounds"), b.x0, b.y0, b.x1, b.y1);
@@ -575,6 +1009,9 @@ class GPUViewer {
       this.hud.innerHTML = `<span style="color:#38bdf8;">${customMsg}</span>`;
       return;
     }
+    const activeEl = typeof document !== "undefined" ? document.activeElement : null;
+    if (activeEl && activeEl.id === "gpuQualitySel") return;
+
     const p = this.getCurrentViewParams();
     const azDeg = p ? p.az : ((((this.azimuth * 180.0 / Math.PI) % 360) + 360) % 360);
     const elDeg = p ? p.el : (this.elevation * 180.0 / Math.PI);
@@ -582,19 +1019,64 @@ class GPUViewer {
     const alt = p ? p.alt : Math.round(this.camPos[2]);
     const latStr = p ? p.lat.toFixed(5) : "0";
     const lonStr = p ? p.lon.toFixed(5) : "0";
+    const radiusKm = this.getRadiusKm();
+    const q = this.qualityMode;
+    const farHalfM = this.meta?.bounds ? 0.5 * (this.meta.bounds.x1 - this.meta.bounds.x0) : 75000;
+    const distFromOrigin = Math.hypot(this.camPos[0], this.camPos[1]);
+    const nearFarEdge = distFromOrigin > farHalfM * 0.55;
+    const recenterBg = this.isLoadingTerrain ? "#475569" : (nearFarEdge ? "#d97706" : "#0d9488");
+    const recenterBorder = this.isLoadingTerrain ? "#64748b" : (nearFarEdge ? "#fbbf24" : "#2dd4bf");
+    const busyBadge = this.loadingBanner
+      ? `<span style="color:#fbbf24;font-weight:700;padding:1px 6px;background:rgba(120,53,15,0.55);border:1px solid #f59e0b;border-radius:4px;">${this.loadingBanner}</span>`
+      : (this.streamStatusText
+        ? `<span style="color:#7dd3fc;font-weight:600;padding:1px 6px;background:rgba(12,74,110,0.55);border:1px solid #38bdf8;border-radius:4px;font-size:11px;">${this.streamStatusText}</span>`
+        : "");
+
+    const statusLabel = this.isIdle
+      ? `<span style="color:#94a3b8;font-weight:700;" title="畫面靜止中已暫停 GPU 重繪以節省電力與資源，拖曳或飛行時立即恢復">💤 GPU 待命 (省電)</span>`
+      : `<span style="color:#22c55e;font-weight:700;">🚀 GPU 即時 (${this.fps} FPS)</span>`;
 
     this.hud.innerHTML = `
-      <span style="color:#22c55e;font-weight:700;">🚀 GPU 即時 (${this.fps} FPS)</span>
+      ${statusLabel}
       <span style="color:#94a3b8;">|</span>
       <span>方位: <b>${azDeg.toFixed(1)}°</b></span>
       <span>仰角: <b>${elDeg.toFixed(1)}°</b></span>
       <span>視角: <b>${hfovDeg}°</b></span>
       <span>高度: <b>${alt}m</b></span>
+      <select id="gpuQualitySel" style="padding:1px 4px;font-size:11px;background:#0f172a;color:#e2e8f0;border:1px solid #475569;border-radius:4px;cursor:pointer;" title="切換 GPU 渲染畫質與動態解析度保護">
+        <option value="auto"${q === "auto" ? " selected" : ""}>畫質: 自動</option>
+        <option value="high"${q === "high" ? " selected" : ""}>畫質: 高</option>
+        <option value="perf"${q === "perf" ? " selected" : ""}>畫質: 效能</option>
+      </select>
+      <button id="btnGpuAutoStream" style="padding:2px 6px;font-size:11px;background:${this.autoStreamEnabled ? "#1e3a5f" : "#1e293b"};color:${this.autoStreamEnabled ? "#7dd3fc" : "#94a3b8"};border:1px solid ${this.autoStreamEnabled ? "#38bdf8" : "#475569"};border-radius:4px;cursor:pointer;font-weight:600;" title="飛行途中自動在背景滑動更新腳下高解析航照與 20m 近景 DEM">🛰️ 自動圖磚: ${this.autoStreamEnabled ? "開" : "關"}</button>
       <a href="https://www.google.com/maps?q=${latStr},${lonStr}" target="_blank" rel="noopener noreferrer" style="color:#38bdf8;text-decoration:none;font-weight:700;padding:2px 6px;background:rgba(15,23,42,0.6);border:1px solid #38bdf8;border-radius:4px;font-size:11px;" title="在新分頁的 Google Maps 中開啟當前經緯度坐標 (${latStr}, ${lonStr})">🗺️ Google 地圖</a>
-      <button id="btnGpuRecenter" style="margin-left:4px;padding:2px 8px;font-size:11px;background:#0d9488;color:#fff;border:1px solid #2dd4bf;border-radius:4px;cursor:pointer;font-weight:700;" title="以目前相機飛行位置為新中心，重新下載周圍 ±45km DEM 與高解析貼圖">📍 置中更新地形</button>
+      <button id="btnGpuRecenter" ${this.isLoadingTerrain ? "disabled" : ""} style="margin-left:4px;padding:2px 8px;font-size:11px;background:${recenterBg};color:#fff;border:1px solid ${recenterBorder};border-radius:4px;cursor:${this.isLoadingTerrain ? "wait" : "pointer"};font-weight:700;" title="${nearFarEdge ? `已飛行距原點 ${(distFromOrigin / 1000).toFixed(1)} km，建議置中更新完整 ±${radiusKm}km 遠景地形` : `以目前相機飛行位置為新中心，重新下載周圍 ±${radiusKm}km DEM 與高解析貼圖`}">📍 置中更新地形</button>
       <button id="btnGpuSnapshotRender" style="margin-left:4px;padding:2px 8px;font-size:11px;background:#0284c7;color:#fff;border:1px solid #38bdf8;border-radius:4px;cursor:pointer;font-weight:700;" title="以此 GPU 畫面角度立即開啟新增繪製並渲染">📸 以此視角直接渲染</button>
+      ${busyBadge}
       <span style="color:#64748b;font-size:11px;">[拖曳旋轉 / 滾輪縮放 / WASD 飛行]</span>
     `;
+
+    const qSel = document.getElementById("gpuQualitySel");
+    if (qSel) {
+      qSel.onmousedown = (e) => e.stopPropagation();
+      qSel.onchange = (e) => {
+        e.stopPropagation();
+        this.qualityMode = qSel.value;
+        if (this.qualityMode === "auto") this.autoScale = 1.0;
+        qSel.blur();
+        this.requestRender(true);
+      };
+    }
+
+    const btnAutoStream = document.getElementById("btnGpuAutoStream");
+    if (btnAutoStream) {
+      btnAutoStream.onclick = (e) => {
+        e.stopPropagation();
+        this.autoStreamEnabled = !this.autoStreamEnabled;
+        this._lastStreamCheckTime = 0;
+        this.updateHUD();
+      };
+    }
 
     const btnRecenter = document.getElementById("btnGpuRecenter");
     if (btnRecenter) {
@@ -686,63 +1168,527 @@ class GPUViewer {
       vfov: Math.max(5, Math.min(120, Math.round(vfovDeg))),
       proj: this.projection === 1 ? "equirectangular" : "pinhole",
       scene_id: this.meta.scene_id || "scene",
+      maxDist: Math.round(this.meta.radius_m ?? (this.meta.bounds ? (this.meta.bounds.x1 - this.meta.bounds.x0) * 0.5 : 75000)),
+      haze: this.meta.shading && this.meta.shading.haze_density != null ? Number(this.meta.shading.haze_density) : null,
     };
+  }
+
+  getRadiusKm() {
+    const r = this.meta?.radius_m ?? (this.meta?.bounds ? (this.meta.bounds.x1 - this.meta.bounds.x0) * 0.5 : 75000);
+    return Math.round(r / 1000);
   }
 
   async recenterAtCurrentPosition() {
     const p = this.getCurrentViewParams();
     if (!p) return;
-    await this.recenterTerrain(p.lat, p.lon, p.alt);
+    await this.recenterTerrain(p.lat, p.lon, p.alt, true, {
+      haze_density: p.haze,
+      radius_m: p.maxDist,
+    });
   }
 
-  async recenterTerrain(lat, lon, alt) {
-    this.updateHUD(`🔄 正在以 (${lat.toFixed(4)}, ${lon.toFixed(4)}) 為新中心下載 ±45km 地形...`);
+  async recenterTerrain(lat, lon, alt, preserveFlightDelta = false, extraOpts = {}) {
+    if (this.isLoadingTerrain) return;
+    this.isLoadingTerrain = true;
+    this.ensureGlExtensions();
+    const startE = this.camPos[0];
+    const startN = this.camPos[1];
+    const reqRadiusM = extraOpts.radius_m != null && !isNaN(extraOpts.radius_m) ? Number(extraOpts.radius_m) : null;
+    const radiusKm = reqRadiusM != null ? Math.round(Math.max(15000, Math.min(150000, reqRadiusM)) / 1000) : this.getRadiusKm();
+    this.loadingBanner = `🔄 正在建置 ±${radiusKm}km 地形 (${lat.toFixed(4)}, ${lon.toFixed(4)})...`;
+    this.updateHUD();
     try {
+      const payload = {
+        lat,
+        lon,
+        alt,
+        alt_mode: extraOpts.altMode || "msl",
+      };
+      if (reqRadiusM != null) payload.radius_m = reqRadiusM;
+      if (extraOpts.haze_density != null && !isNaN(extraOpts.haze_density)) {
+        payload.haze_density = Math.max(0.0, Number(extraOpts.haze_density));
+      }
+
       const resp = await fetch("/api/gpu/recenter", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ lat, lon, alt }),
+        body: JSON.stringify(payload),
       });
       if (!resp.ok) {
         throw new Error(`HTTP ${resp.status}`);
       }
       const newMeta = await resp.json();
-      this.meta = newMeta;
-      this.camPos[0] = 0.0;
-      this.camPos[1] = 0.0;
-      this.camPos[2] = alt;
-      await this.reloadTexturesAndHeight();
+      if (payload.haze_density != null && newMeta.shading) {
+        newMeta.shading.haze_density = payload.haze_density;
+      }
+      this.loadingBanner = `🔄 正在下載 ±${radiusKm}km 高解析 DEM 與航照圖磚...`;
       this.updateHUD();
+
+      // Download all new height & orthophoto assets BEFORE touching active scene state
+      // so old terrain, camera position, and peak labels stay 100% aligned until atomic swap.
+      const assets = await this.fetchTerrainAssets(newMeta);
+      const resolvedAlt = Number.isFinite(newMeta.cam_z_enu) ? newMeta.cam_z_enu : alt;
+      const nextCamPos = preserveFlightDelta
+        ? [this.camPos[0] - startE, this.camPos[1] - startN, this.camPos[2]]
+        : [0.0, 0.0, resolvedAlt];
+      this.isRunning = true;
+      this.commitTerrainAssets(newMeta, assets, nextCamPos);
     } catch (err) {
       alert(`置中更新地形失敗: ${err.message}`);
+    } finally {
+      this.isLoadingTerrain = false;
+      this.loadingBanner = "";
       this.updateHUD();
+      this.notifyMetaBox(true);
     }
   }
 
   async setCameraView(p) {
-    if (p.az != null) this.azimuth = (p.az * Math.PI) / 180.0;
-    if (p.el != null) this.elevation = (p.el * Math.PI) / 180.0;
-    if (p.hfov != null) this.hfov = (p.hfov * Math.PI) / 180.0;
-    if (p.proj != null) this.projection = p.proj;
+    if (p.az != null && !isNaN(p.az)) this.azimuth = (p.az * Math.PI) / 180.0;
+    if (p.el != null && !isNaN(p.el)) this.elevation = (p.el * Math.PI) / 180.0;
+    if (p.hfov != null && !isNaN(p.hfov)) {
+      this.hfov = Math.max(10.0, Math.min(115.0, p.hfov)) * (Math.PI / 180.0);
+    }
+    if (p.proj != null) {
+      this.projection = (p.proj === 1 || p.proj === "equirectangular") ? 1 : 0;
+    }
+
+    const hasHaze = p.haze != null && p.haze !== "" && !isNaN(Number(p.haze));
+    const hazeVal = hasHaze ? Math.max(0.0, Number(p.haze)) : null;
+    if (this.meta && this.meta.shading) {
+      if (hazeVal != null) {
+        this.meta.shading.haze_density = hazeVal;
+      } else {
+        this.meta.shading.haze_density = this._defaultHazeDensity ?? 0.5;
+      }
+    }
+
+    const hasMaxDist = p.maxDist != null && p.maxDist !== "" && !isNaN(Number(p.maxDist));
+    const targetRadiusM = hasMaxDist ? Math.max(15000.0, Math.min(150000.0, Number(p.maxDist))) : null;
+    const altMode = p.altMode === "agl" ? "agl" : "msl";
 
     const cur = this.getCurrentViewParams();
-    if (!cur) return;
+    if (!cur || !this.meta) {
+      await this.recenterTerrain(p.lat, p.lon, p.alt, false, {
+        altMode,
+        radius_m: targetRadiusM,
+        haze_density: hazeVal,
+      });
+      return;
+    }
+
+    const curRadiusM = this.meta.radius_m ?? (this.meta.bounds ? (this.meta.bounds.x1 - this.meta.bounds.x0) * 0.5 : 75000);
+    const needRadiusRebuild = targetRadiusM != null && Math.abs(targetRadiusM - curRadiusM) > 2500.0;
     const dLat = (p.lat - cur.lat) * 111132.95;
     const dLon = (p.lon - cur.lon) * 111412.84 * Math.cos((cur.lat * Math.PI) / 180.0);
     const dist = Math.hypot(dLat, dLon);
 
-    if (dist > 3000.0) {
-      await this.recenterTerrain(p.lat, p.lon, p.alt);
+    if (dist > 3000.0 || needRadiusRebuild) {
+      await this.recenterTerrain(p.lat, p.lon, p.alt, false, {
+        altMode,
+        radius_m: targetRadiusM,
+        haze_density: hazeVal,
+      });
     } else {
-      this.camPos[0] += dLon;
-      this.camPos[1] += dLat;
-      this.camPos[2] = p.alt;
+      const nextE = this.camPos[0] + dLon;
+      const nextN = this.camPos[1] + dLat;
+      this.camPos[0] = nextE;
+      this.camPos[1] = nextN;
+      if (altMode === "agl" && this.farHeightData) {
+        const ground = this.sampleHeightAt(nextE, nextN);
+        this.camPos[2] = (Number.isFinite(ground) ? ground : 0.0) + p.alt;
+      } else {
+        this.camPos[2] = p.alt;
+      }
+      this.isRunning = true;
+      this.requestRender(true);
     }
     this.updateHUD();
+    this.notifyMetaBox(true);
+  }
+
+  setPointFilters({ showPoints, enabledGrades, includeLost }) {
+    if (showPoints != null) this.showPoints = Boolean(showPoints);
+    if (enabledGrades) this.enabledGrades = new Set(enabledGrades);
+    if (includeLost != null) this.includeLost = Boolean(includeLost);
+    this._lastOverlayKey = "";
+    if (this.isRunning) {
+      this.renderOverlay(true);
+      this.notifyMetaBox(true);
+    }
+  }
+
+  updateHoverHighlight() {
+    if (!this.isRunning || !this.showPoints || this._visibleScreenPoints.length === 0) return;
+    let bestKey = "";
+    if (this.hoverMouse) {
+      let bestD2 = 22 * 22;
+      for (let i = 0; i < this._visibleScreenPoints.length; i++) {
+        const item = this._visibleScreenPoints[i];
+        const dx = item.sx - this.hoverMouse.x;
+        const dy = item.sy - this.hoverMouse.y;
+        const d2 = dx * dx + dy * dy;
+        if (d2 < bestD2) {
+          bestD2 = d2;
+          bestKey = item.key;
+        }
+      }
+    }
+    if (bestKey !== this._hoveredPeakKey) {
+      this._hoveredPeakKey = bestKey;
+      this.renderOverlay(true);
+    }
+  }
+
+  boxBlendWeight(uvx, uvy) {
+    const edge = Math.min(Math.min(uvx, 1.0 - uvx), Math.min(uvy, 1.0 - uvy));
+    if (edge <= 0.0) return 0.0;
+    if (edge >= 0.06) return 1.0;
+    const t = edge / 0.06;
+    return t * t * (3.0 - 2.0 * t);
+  }
+
+  sampleHeightGrid(data, nx, ny, uvx, uvy) {
+    const cx = Math.max(0.0, Math.min(1.0, uvx)) * (nx - 1);
+    const cy = Math.max(0.0, Math.min(1.0, uvy)) * (ny - 1);
+    const x0 = Math.floor(cx);
+    const y0 = Math.floor(cy);
+    const x1 = Math.min(x0 + 1, nx - 1);
+    const y1 = Math.min(y0 + 1, ny - 1);
+    const fx = cx - x0;
+    const fy = cy - y0;
+    const row0 = y0 * nx;
+    const row1 = y1 * nx;
+    const h00 = data[row0 + x0];
+    const h10 = data[row0 + x1];
+    const h01 = data[row1 + x0];
+    const h11 = data[row1 + x1];
+    return (h00 + (h10 - h00) * fx) * (1.0 - fy) + (h01 + (h11 - h01) * fx) * fy;
+  }
+
+  sampleHeightAt(px, py) {
+    const b = this.meta.bounds;
+    const farUVx = (px - b.x0) / (b.x1 - b.x0);
+    const farUVy = (py - b.y0) / (b.y1 - b.y0);
+    if (this.nearHeightData && this.meta.near_bounds) {
+      const nb = this.meta.near_bounds;
+      const nearUVx = (px - nb.x0) / (nb.x1 - nb.x0);
+      const nearUVy = (py - nb.y0) / (nb.y1 - nb.y0);
+      const w = this.boxBlendWeight(nearUVx, nearUVy);
+      if (w >= 0.999) {
+        return this.sampleHeightGrid(this.nearHeightData, nb.nx, nb.ny, nearUVx, nearUVy);
+      }
+      if (w > 0.0) {
+        const hNear = this.sampleHeightGrid(this.nearHeightData, nb.nx, nb.ny, nearUVx, nearUVy);
+        const hFar = this.sampleHeightGrid(this.farHeightData, b.nx, b.ny, farUVx, farUVy);
+        return hFar + (hNear - hFar) * w;
+      }
+    }
+    return this.sampleHeightGrid(this.farHeightData, b.nx, b.ny, farUVx, farUVy);
+  }
+
+  isPointVisibleLOS(tx, ty, tzCurv, dist) {
+    const roX = this.camPos[0];
+    const roY = this.camPos[1];
+    const roZ = this.camPos[2];
+    const invD = 1.0 / dist;
+    const dx = (tx - roX) * invD;
+    const dy = (ty - roY) * invD;
+    const dz = (tzCurv - roZ) * invD;
+    const rEff2 = 2.0 * this.meta.r_eff;
+    const b = this.meta.bounds;
+
+    const tStart = Math.min(45.0, dist * 0.05);
+    const tEnd = dist - Math.max(120.0, dist * 0.015);
+    if (tEnd <= tStart) return true;
+
+    let t = tStart;
+    while (t < tEnd) {
+      const px = roX + dx * t;
+      const py = roY + dy * t;
+      const pz = roZ + dz * t;
+      if (px >= b.x0 && px <= b.x1 && py >= b.y0 && py <= b.y1) {
+        const terrZ = this.sampleHeightAt(px, py) - (px * px + py * py) / rEff2;
+        if (terrZ > pz + 18.0) {
+          return false;
+        }
+      }
+      t += Math.max(40.0, Math.min(260.0, t * 0.025));
+    }
+    return true;
+  }
+
+  collectVisiblePoints(cssW, cssH) {
+    const az = this.azimuth;
+    const el = this.elevation;
+    const sinAz = Math.sin(az), cosAz = Math.cos(az);
+    const sinEl = Math.sin(el), cosEl = Math.cos(el);
+    const fX = sinAz * cosEl, fY = cosAz * cosEl, fZ = sinEl;
+    const rX = cosAz, rY = -sinAz, rZ = 0.0;
+    const uX = -sinAz * sinEl, uY = -cosAz * sinEl, uZ = cosEl;
+
+    const aspect = cssW / Math.max(1, cssH);
+    const tanHalfH = Math.tan(this.hfov * 0.5);
+    const tanHalfV = tanHalfH / aspect;
+    const roX = this.camPos[0], roY = this.camPos[1], roZ = this.camPos[2];
+    const rEff2 = 2.0 * this.meta.r_eff;
+    const b = this.meta.bounds;
+
+    const candidates = [];
+    for (let i = 0; i < this.peaks.length; i++) {
+      const pt = this.peaks[i];
+      if (pt.e == null || pt.n == null) continue;
+      const g = pt.grade >= 1 && pt.grade <= 6 ? pt.grade : 6;
+      if (!this.enabledGrades.has(g)) continue;
+      if (!this.includeLost && pt.status_code === "X") continue;
+      if (pt.e < b.x0 || pt.e > b.x1 || pt.n < b.y0 || pt.n > b.y1) continue;
+
+      const hSurf = this.sampleHeightAt(pt.e, pt.n);
+      const rawElev = pt.elev != null && isFinite(pt.elev) ? pt.elev : hSurf;
+      const zMsl = Math.max(hSurf, Math.min(rawElev, hSurf + 100.0));
+      const zCurv = zMsl - (pt.e * pt.e + pt.n * pt.n) / rEff2;
+
+      const vx = pt.e - roX;
+      const vy = pt.n - roY;
+      const vz = zCurv - roZ;
+      const dist = Math.hypot(vx, vy, vz);
+      if (dist < 30.0) continue;
+
+      let sx, sy;
+      if (this.projection === 1) {
+        const dx = vx / dist, dy = vy / dist, dz = vz / dist;
+        const ptAz = Math.atan2(dx, dy);
+        const ptEl = Math.asin(Math.max(-1.0, Math.min(1.0, dz)));
+        const dAz = ((((ptAz - az + Math.PI) % (2.0 * Math.PI)) + 2.0 * Math.PI) % (2.0 * Math.PI)) - Math.PI;
+        sx = (dAz / (2.0 * Math.PI) + 0.5) * cssW;
+        sy = (0.5 - ptEl / Math.PI) * cssH;
+      } else {
+        const zCam = vx * fX + vy * fY + vz * fZ;
+        if (zCam <= 1.0) continue;
+        const xCam = vx * rX + vy * rY + vz * rZ;
+        const yCam = vx * uX + vy * uY + vz * uZ;
+        const ndcX = (xCam / zCam) / tanHalfH;
+        const ndcY = (yCam / zCam) / tanHalfV;
+        if (Math.abs(ndcX) > 1.06 || Math.abs(ndcY) > 1.06) continue;
+        sx = (ndcX * 0.5 + 0.5) * cssW;
+        sy = (0.5 - ndcY * 0.5) * cssH;
+      }
+
+      if (sx < -20 || sx > cssW + 20 || sy < -20 || sy > cssH + 20) continue;
+      if (!this.isPointVisibleLOS(pt.e, pt.n, zCurv, dist)) continue;
+
+      candidates.push({
+        key: `${pt.name}_${pt.e}_${pt.n}_${g}`,
+        pt,
+        grade: g,
+        sx,
+        sy,
+        dist,
+        elevDisp: pt.elev != null && isFinite(pt.elev) ? pt.elev : hSurf,
+      });
+    }
+
+    candidates.sort((a, bItem) => {
+      if (a.grade !== bItem.grade) return a.grade - bItem.grade;
+      const scoreA = (a.elevDisp || 0) - a.dist * 0.015;
+      const scoreB = (bItem.elevDisp || 0) - bItem.dist * 0.015;
+      return scoreB - scoreA;
+    });
+    return candidates;
+  }
+
+  drawHoveredPeakLabel(ctx, item, col, cssW) {
+    ctx.beginPath();
+    ctx.moveTo(item.sx, item.sy - 6.8);
+    ctx.lineTo(item.sx - 6.1, item.sy + 5.1);
+    ctx.lineTo(item.sx + 6.1, item.sy + 5.1);
+    ctx.closePath();
+    ctx.fillStyle = col;
+    ctx.fill();
+    ctx.strokeStyle = "#ffffff";
+    ctx.lineWidth = 1.4;
+    ctx.stroke();
+
+    const parts = [
+      `▲ ${item.pt.name}`,
+      item.pt.grade_label || "",
+      item.elevDisp != null ? `${Math.round(item.elevDisp)}m` : "",
+      `${(item.dist / 1000).toFixed(1)}km`,
+    ].filter(Boolean);
+    const text = parts.join(" · ");
+    ctx.font = '700 12px -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans TC", sans-serif';
+    const tw = ctx.measureText(text).width;
+    const padX = 8;
+    const boxW = tw + padX * 2;
+    const boxH = 24;
+    const bx = Math.max(6, Math.min(cssW - boxW - 6, item.sx - boxW * 0.5));
+    let by = item.sy - 16 - boxH;
+    if (by < 50) by = item.sy + 14;
+
+    ctx.beginPath();
+    ctx.moveTo(item.sx, item.sy - 7);
+    ctx.lineTo(item.sx, by > item.sy ? by : by + boxH);
+    ctx.strokeStyle = col;
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+
+    ctx.fillStyle = "rgba(15, 23, 42, 0.94)";
+    ctx.fillRect(bx, by, boxW, boxH);
+    ctx.strokeStyle = col;
+    ctx.lineWidth = 1.5;
+    ctx.strokeRect(bx, by, boxW, boxH);
+    ctx.fillStyle = "#fef08a";
+    ctx.fillText(text, bx + padX, by + boxH * 0.5 + 0.5);
+  }
+
+  renderOverlay(force = false) {
+    if (!this.overlayCanvas || !this.overlayCtx || !this.meta) return;
+    const ctx = this.overlayCtx;
+    const cssW = Math.max(1, this.canvas.clientWidth);
+    const cssH = Math.max(1, this.canvas.clientHeight);
+    const dpr = Math.min(window.devicePixelRatio || 1, 2.0);
+    const pw = Math.round(cssW * dpr);
+    const ph = Math.round(cssH * dpr);
+    if (this.overlayCanvas.width !== pw || this.overlayCanvas.height !== ph) {
+      this.overlayCanvas.width = pw;
+      this.overlayCanvas.height = ph;
+      force = true;
+    }
+
+    let gradeMask = 0;
+    this.enabledGrades.forEach((g) => { gradeMask |= (1 << g); });
+    const key = [
+      Math.round(this.camPos[0]), Math.round(this.camPos[1]), Math.round(this.camPos[2]),
+      (this.azimuth * 1000) | 0, (this.elevation * 1000) | 0, (this.hfov * 1000) | 0,
+      this.projection, cssW, cssH, this.showPoints ? 1 : 0, gradeMask, this.includeLost ? 1 : 0,
+      this._hoveredPeakKey, this.peaks.length,
+    ].join("|");
+
+    if (!force && key === this._lastOverlayKey) return;
+    this._lastOverlayKey = key;
+
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, cssW, cssH);
+    this._visibleScreenPoints = [];
+
+    if (!this.showPoints || !this.peaks || this.peaks.length === 0 || !this.farHeightData) return;
+
+    const GRADE_COLORS = {
+      1: "#facc15", 2: "#fb923c", 3: "#38bdf8",
+      4: "#4ade80", 5: "#a3e635", 6: "#c084fc",
+    };
+
+    const candidates = this.collectVisiblePoints(cssW, cssH);
+    this._visibleScreenPoints = candidates;
+
+    const placedBoxes = [];
+    const placedDots = [];
+    const hudRect = { x0: 0, y0: 0, x1: Math.min(cssW * 0.85, 760), y1: 48 };
+    const collides = (x0, y0, x1, y1) => {
+      if (x0 < hudRect.x1 && x1 > hudRect.x0 && y0 < hudRect.y1 && y1 > hudRect.y0) return true;
+      for (let j = 0; j < placedBoxes.length; j++) {
+        const pb = placedBoxes[j];
+        if (x0 < pb.x1 && x1 > pb.x0 && y0 < pb.y1 && y1 > pb.y0) return true;
+      }
+      return false;
+    };
+
+    const drawTri = (x, y, sz, fill) => {
+      ctx.beginPath();
+      ctx.moveTo(x, y - sz);
+      ctx.lineTo(x - sz * 0.9, y + sz * 0.75);
+      ctx.lineTo(x + sz * 0.9, y + sz * 0.75);
+      ctx.closePath();
+      ctx.fillStyle = fill;
+      ctx.fill();
+      ctx.strokeStyle = "#020617";
+      ctx.lineWidth = 1.2;
+      ctx.stroke();
+    };
+
+    let hoveredItem = null;
+    let labelCount = 0;
+    const maxLabels = 48;
+    ctx.font = '600 11px -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans TC", sans-serif';
+    ctx.textBaseline = "middle";
+
+    for (let i = 0; i < candidates.length; i++) {
+      const item = candidates[i];
+      if (item.key === this._hoveredPeakKey) {
+        hoveredItem = item;
+        continue;
+      }
+      const col = GRADE_COLORS[item.grade] || "#c084fc";
+      const triSize = item.grade === 1 ? 5.2 : item.grade === 2 ? 4.5 : item.grade === 3 ? 4.0 : 3.4;
+
+      let dotTooClose = false;
+      for (let j = 0; j < placedDots.length; j++) {
+        if (Math.hypot(placedDots[j].x - item.sx, placedDots[j].y - item.sy) < 9) {
+          dotTooClose = true;
+          break;
+        }
+      }
+
+      const labelText = item.elevDisp != null ? `${item.pt.name} ${Math.round(item.elevDisp)}m` : item.pt.name;
+      let labelPlaced = false;
+
+      if (labelCount < maxLabels) {
+        const boxW = ctx.measureText(labelText).width + 15;
+        const boxH = 18;
+        const bx = Math.max(4, Math.min(cssW - boxW - 4, item.sx - boxW * 0.5));
+        const tryOffsets = [14, 34];
+        for (let oi = 0; oi < tryOffsets.length; oi++) {
+          const by = item.sy - tryOffsets[oi] - boxH;
+          if (by < 4 || by + boxH > cssH - 4) continue;
+          if (!collides(bx - 3, by - 2, bx + boxW + 3, by + boxH + 2)) {
+            ctx.beginPath();
+            ctx.moveTo(item.sx, item.sy - triSize);
+            ctx.lineTo(item.sx, by + boxH);
+            ctx.strokeStyle = "rgba(226, 232, 240, 0.55)";
+            ctx.lineWidth = 1.0;
+            ctx.stroke();
+
+            ctx.fillStyle = "rgba(15, 23, 42, 0.78)";
+            ctx.fillRect(bx, by, boxW, boxH);
+            ctx.fillStyle = col;
+            ctx.fillRect(bx, by, 3, boxH);
+            ctx.strokeStyle = "rgba(148, 163, 184, 0.35)";
+            ctx.lineWidth = 0.8;
+            ctx.strokeRect(bx, by, boxW, boxH);
+
+            ctx.fillStyle = "#f8fafc";
+            ctx.fillText(labelText, bx + 8, by + boxH * 0.5 + 0.5);
+
+            placedBoxes.push({ x0: bx - 3, y0: by - 2, x1: bx + boxW + 3, y1: by + boxH + 2 });
+            labelCount++;
+            labelPlaced = true;
+            break;
+          }
+        }
+      }
+
+      if (labelPlaced || !dotTooClose) {
+        drawTri(item.sx, item.sy, triSize, col);
+        placedDots.push({ x: item.sx, y: item.sy });
+      }
+    }
+
+    if (hoveredItem) {
+      this.drawHoveredPeakLabel(ctx, hoveredItem, GRADE_COLORS[hoveredItem.grade] || "#facc15", cssW);
+    }
   }
 
   stop() {
     this.isRunning = false;
+    this.isIdle = false;
+    if (this._rafId !== null) {
+      cancelAnimationFrame(this._rafId);
+      this._rafId = null;
+    }
+    if (this.overlayCanvas && this.overlayCtx) {
+      this.overlayCtx.clearRect(0, 0, this.overlayCanvas.width, this.overlayCanvas.height);
+      this._lastOverlayKey = "";
+    }
   }
 }
 

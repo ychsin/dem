@@ -33,6 +33,12 @@ const GRADE_COLORS = {
   4: "#4ade80", 5: "#a3e635", 6: "#c084fc",
 };
 
+function syncGpuPointFilters() {
+  if (typeof gpuViewerInstance !== "undefined" && gpuViewerInstance && typeof gpuViewerInstance.setPointFilters === "function") {
+    gpuViewerInstance.setPointFilters({ showPoints, enabledGrades, includeLost });
+  }
+}
+
 function applyPointFilters() {
   visiblePoints = allVisiblePoints.filter((pt) => {
     const g = pt.grade >= 1 && pt.grade <= 6 ? pt.grade : 6;
@@ -41,6 +47,7 @@ function applyPointFilters() {
     return true;
   });
   document.getElementById("btnPoints").textContent = `三角點標記 (${visiblePoints.length}/${allVisiblePoints.length})`;
+  syncGpuPointFilters();
   draw();
 }
 
@@ -580,7 +587,7 @@ window.addEventListener("keydown", (e) => {
   else if (e.key === "h" || e.key === "H") fitHeight();
 });
 document.getElementById("btnCrosshair").onclick = (e) => { showCrosshair = !showCrosshair; e.target.classList.toggle("active", showCrosshair); draw(); };
-document.getElementById("btnPoints").onclick = (e) => { showPoints = !showPoints; e.target.classList.toggle("active", showPoints); draw(); };
+document.getElementById("btnPoints").onclick = (e) => { showPoints = !showPoints; e.target.classList.toggle("active", showPoints); syncGpuPointFilters(); draw(); };
 document.getElementById("snapSlider").oninput = (e) => { snapRadiusCss = Number(e.target.value); document.getElementById("snapVal").textContent = `${snapRadiusCss}px`; };
 document.getElementById("btnClearPins").onclick = () => { pins = []; renderPins(); draw(); };
 document.getElementById("btnPinCurrent").onclick = () => {
@@ -592,41 +599,66 @@ let gpuViewerInstance = null;
 let isGpuMode = false;
 const btnToggleGpu = document.getElementById("btnToggleGpu");
 const gpuCanvas = document.getElementById("gpuCanvas");
+const gpuOverlayCanvas = document.getElementById("gpuOverlayCanvas");
 const gpuHud = document.getElementById("gpuHud");
 const cpuCanvas = document.getElementById("canvas");
 
+function openGpuOverlayUI() {
+  isGpuMode = true;
+  if (btnToggleGpu) {
+    btnToggleGpu.textContent = "✕ 退出 GPU 模式";
+    btnToggleGpu.style.background = "#dc2626";
+    btnToggleGpu.style.borderColor = "#ef4444";
+  }
+  gpuCanvas.style.display = "block";
+  if (gpuOverlayCanvas) gpuOverlayCanvas.style.display = "block";
+  gpuHud.style.display = "flex";
+  cpuCanvas.style.display = "none";
+
+  if (!gpuViewerInstance) {
+    try {
+      gpuViewerInstance = new window.GPUViewer(gpuCanvas, gpuHud, gpuOverlayCanvas);
+    } catch (err) {
+      alert(`無法啟動 GPU 模式: ${err.message}`);
+      isGpuMode = false;
+      if (btnToggleGpu) {
+        btnToggleGpu.textContent = "🚀 GPU 3D 即時模式";
+        btnToggleGpu.style.background = "#0284c7";
+        btnToggleGpu.style.borderColor = "#38bdf8";
+      }
+      gpuCanvas.style.display = "none";
+      if (gpuOverlayCanvas) gpuOverlayCanvas.style.display = "none";
+      gpuHud.style.display = "none";
+      cpuCanvas.style.display = "block";
+      return false;
+    }
+  }
+  syncGpuPointFilters();
+  return true;
+}
+
 if (btnToggleGpu && gpuCanvas && gpuHud) {
   btnToggleGpu.onclick = async () => {
-    isGpuMode = !isGpuMode;
-    if (isGpuMode) {
-      btnToggleGpu.textContent = "✕ 退出 GPU 模式";
-      btnToggleGpu.style.background = "#dc2626";
-      btnToggleGpu.style.borderColor = "#ef4444";
-      gpuCanvas.style.display = "block";
-      gpuHud.style.display = "flex";
-      cpuCanvas.style.display = "none";
-
-      if (!gpuViewerInstance) {
-        try {
-          gpuViewerInstance = new window.GPUViewer(gpuCanvas, gpuHud);
-        } catch (err) {
-          alert(`無法啟動 GPU 模式: ${err.message}`);
-          isGpuMode = false;
-          btnToggleGpu.textContent = "🚀 GPU 3D 即時模式";
-          btnToggleGpu.style.background = "#0284c7";
-          btnToggleGpu.style.borderColor = "#38bdf8";
-          gpuCanvas.style.display = "none";
-          gpuHud.style.display = "none";
-          cpuCanvas.style.display = "block";
-          return;
-        }
-      }
+    if (!isGpuMode) {
+      if (!openGpuOverlayUI()) return;
       try {
-        await gpuViewerInstance.loadScene();
+        if (currentInfo && currentInfo.has_scene) {
+          await gpuViewerInstance.loadScene();
+        } else if (typeof window.getRenderFormParams === "function") {
+          const fp = window.getRenderFormParams();
+          if (fp) {
+            await gpuViewerInstance.setCameraView(fp);
+          } else {
+            await gpuViewerInstance.loadScene();
+          }
+        } else {
+          await gpuViewerInstance.loadScene();
+        }
       } catch (err) {
         alert(`載入 GPU 地形資料失敗: ${err.message}`);
       }
     } else {
+      isGpuMode = false;
       btnToggleGpu.textContent = "🚀 GPU 3D 即時模式";
       btnToggleGpu.style.background = "#0284c7";
       btnToggleGpu.style.borderColor = "#38bdf8";
@@ -643,12 +675,68 @@ if (btnToggleGpu && gpuCanvas && gpuHud) {
         if (rfHfov) rfHfov.value = Math.round(hfovDeg);
       }
       gpuCanvas.style.display = "none";
+      if (gpuOverlayCanvas) gpuOverlayCanvas.style.display = "none";
       gpuHud.style.display = "none";
       cpuCanvas.style.display = "block";
+      renderCpuMetaBox();
       draw();
     }
   };
 }
+
+function renderCpuMetaBox() {
+  const box = document.getElementById("metaBox");
+  if (!box) return;
+  if (!currentInfo || !currentInfo.has_scene || !currentInfo.width || !currentInfo.height) {
+    box.innerHTML = '<div style="color:#94a3b8;">目前尚無繪製成果，請點擊上方「＋ 新增繪製」。</div>';
+    return;
+  }
+  const c = currentInfo.metadata?.camera || {}, r = currentInfo.metadata?.render || {};
+  const modeLabel = r.color_mode === "orthophoto" ? "內政部正射影像 (空照貼圖)" : r.color_mode === "earth" ? "經典大地色" : "海拔漸層配色";
+  const rows = [
+    ["場景名稱", currentInfo.active_scene_id || "-"],
+    ["解析度", `${imgW} × ${imgH}`], ["投影模式", c.projection],
+    ["著色模式", modeLabel],
+    ["觀察點", `${Number(c.lat).toFixed(5)}, ${Number(c.lon).toFixed(5)}`],
+    ["海拔 (MSL)", `${Number(c.altitude_msl_m).toFixed(1)} m`],
+    ["方位 / 仰角", `${c.azimuth_deg}° / ${c.elevation_deg}°`],
+    ["視野 (H×V)", `${c.hfov_deg}° × ${c.vfov_deg}°`],
+    ["可見三角點", `${allVisiblePoints.length} 處`],
+    ["DEM 來源", (r.sources_used || []).join(", ") || "-"],
+  ];
+  box.innerHTML = rows.map(([k, v]) => `<div class="meta-row"><span>${k}</span><span>${v}</span></div>`).join("");
+}
+
+window.updateGpuMetaBox = function(st) {
+  if (!isGpuMode || !st) return;
+  const box = document.getElementById("metaBox");
+  if (!box) return;
+  const r = currentInfo?.metadata?.render || {};
+  const statusBadge = st.isIdle
+    ? '<span style="color:#94a3b8;">💤 GPU 3D 待命 (省電)</span>'
+    : `<span style="color:#22c55e;">🚀 GPU 3D 即時 (${st.fps} FPS)</span>`;
+  const altStr = Number.isFinite(st.agl)
+    ? `${st.alt} m (離地 ${st.agl >= 0 ? "+" : ""}${Math.round(st.agl)} m)`
+    : `${st.alt} m`;
+  const hazeStr = st.haze != null && Number.isFinite(st.haze)
+    ? (st.haze <= 0.001 ? "關閉 (0.00)" : `${Number(st.haze).toFixed(2)}`)
+    : "預設";
+  const rows = [
+    ["檢視模式", statusBadge],
+    ["場景名稱", st.scene_id || currentInfo?.active_scene_id || "-"],
+    ["渲染解析度", `${st.renderW} × ${st.renderH} (${st.qualityLabel})`],
+    ["投影模式", st.proj || "pinhole"],
+    ["觀察點", `${st.lat.toFixed(5)}, ${st.lon.toFixed(5)}`],
+    ["海拔 (MSL)", altStr],
+    ["方位 / 仰角", `${st.az.toFixed(1)}° / ${st.el.toFixed(1)}°`],
+    ["視野 (H×V)", `${st.hfov}° × ${st.vfov}°`],
+    ["大氣霧濃度", hazeStr],
+    ["地形範圍", `±${st.radiusKm} km (距中心 ${st.offsetKm.toFixed(1)} km)`],
+    ["可見三角點", `${st.visiblePeaks} / ${st.totalPeaks} 處`],
+    ["DEM 來源", (r.sources_used || []).join(", ") || "-"],
+  ];
+  box.innerHTML = rows.map(([k, v]) => `<div class="meta-row"><span>${k}</span><span>${v}</span></div>`).join("");
+};
 window.getGpuViewParams = function() {
   if (gpuViewerInstance) {
     return gpuViewerInstance.getCurrentViewParams();
@@ -657,8 +745,8 @@ window.getGpuViewParams = function() {
 };
 
 window.applyCameraParamsToGpu = async function(p) {
-  if (!isGpuMode && btnToggleGpu) {
-    await btnToggleGpu.onclick();
+  if (!isGpuMode) {
+    if (!openGpuOverlayUI()) return;
   }
   if (gpuViewerInstance) {
     await gpuViewerInstance.setCameraView(p);
@@ -727,20 +815,9 @@ async function reloadActiveScene() {
     if (el) el.textContent = `(${counts[g]})`;
   }
   applyPointFilters();
-  const c = info.metadata?.camera || {}, r = info.metadata?.render || {};
-  const modeLabel = r.color_mode === "orthophoto" ? "內政部正射影像 (空照貼圖)" : r.color_mode === "earth" ? "經典大地色" : "海拔漸層配色";
-  const rows = [
-    ["場景名稱", info.active_scene_id || "-"],
-    ["解析度", `${imgW} × ${imgH}`], ["投影模式", c.projection],
-    ["著色模式", modeLabel],
-    ["觀察點", `${Number(c.lat).toFixed(5)}, ${Number(c.lon).toFixed(5)}`],
-    ["海拔 (MSL)", `${Number(c.altitude_msl_m).toFixed(1)} m`],
-    ["方位 / 仰角", `${c.azimuth_deg}° / ${c.elevation_deg}°`],
-    ["視野 (H×V)", `${c.hfov_deg}° × ${c.vfov_deg}°`],
-    ["可見三角點", `${allVisiblePoints.length} 處`],
-    ["DEM 來源", (r.sources_used || []).join(", ") || "-"],
-  ];
-  document.getElementById("metaBox").innerHTML = rows.map(([k, v]) => `<div class="meta-row"><span>${k}</span><span>${v}</span></div>`).join("");
+  if (!isGpuMode) {
+    renderCpuMetaBox();
+  }
 
   const nextImg = new Image();
   nextImg.onload = () => {
