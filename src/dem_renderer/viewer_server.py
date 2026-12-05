@@ -9,6 +9,7 @@ import hmac
 import json
 import os
 import socket
+import sys
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -68,10 +69,6 @@ def make_manager_handler(
     auth: Optional[tuple[str, str]] = None,
     write_auth: Optional[tuple[str, str]] = None,
 ):
-    index_html = (STATIC_DIR / "index.html").read_bytes()
-    app_js = (STATIC_DIR / "app.js").read_bytes()
-    manager_js = (STATIC_DIR / "manager.js").read_bytes()
-
     class ViewerHandler(BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args) -> None:
             return
@@ -89,17 +86,20 @@ def make_manager_handler(
             )
             if use_gzip:
                 body = gzip.compress(body, compresslevel=5)
-            self.send_response(code)
-            self.send_header("Content-Type", content_type)
-            self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "no-store")
-            if use_gzip:
-                self.send_header("Content-Encoding", "gzip")
-            if extra_headers:
-                for k, v in extra_headers.items():
-                    self.send_header(k, v)
-            self.end_headers()
-            self.wfile.write(body)
+            try:
+                self.send_response(code)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                if use_gzip:
+                    self.send_header("Content-Encoding", "gzip")
+                if extra_headers:
+                    for k, v in extra_headers.items():
+                        self.send_header(k, v)
+                self.end_headers()
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                return
 
         def _send_json(self, code: int, payload: Any, extra_headers: Optional[Dict[str, str]] = None) -> None:
             self._send(code, "application/json; charset=utf-8", json.dumps(payload, ensure_ascii=False).encode("utf-8"), extra_headers=extra_headers)
@@ -133,11 +133,11 @@ def make_manager_handler(
             parsed = urlparse(self.path)
             path = parsed.path
             if path in ("/", "/index.html"):
-                return self._send(HTTPStatus.OK, "text/html; charset=utf-8", index_html)
+                return self._send(HTTPStatus.OK, "text/html; charset=utf-8", (STATIC_DIR / "index.html").read_bytes())
             if path == "/app.js":
-                return self._send(HTTPStatus.OK, "application/javascript; charset=utf-8", app_js)
+                return self._send(HTTPStatus.OK, "application/javascript; charset=utf-8", (STATIC_DIR / "app.js").read_bytes())
             if path == "/manager.js":
-                return self._send(HTTPStatus.OK, "application/javascript; charset=utf-8", manager_js)
+                return self._send(HTTPStatus.OK, "application/javascript; charset=utf-8", (STATIC_DIR / "manager.js").read_bytes())
             if path == "/gpu_viewer.js":
                 gpu_js_path = STATIC_DIR / "gpu_viewer.js"
                 if gpu_js_path.exists():
@@ -158,9 +158,15 @@ def make_manager_handler(
 
             active = manager.get_active()
             if path == "/api/info":
+                range_info = (
+                    manager.get_dem_range_info()
+                    if hasattr(manager, "get_dem_range_info")
+                    else {"default_range_m": 75_000.0, "gpu_radius_m": 75_000.0}
+                )
                 base = {
                     "water_names_enabled": manager.water_lookup.is_loaded,
                     "readonly": readonly, "write_auth_required": write_auth is not None,
+                    **range_info,
                 }
                 if active is None:
                     return self._send_json(HTTPStatus.OK, {
@@ -176,16 +182,21 @@ def make_manager_handler(
                     "query_mode": active.query_mode, **base,
                 })
 
-            if active is None:
-                return self._send_json(HTTPStatus.NOT_FOUND, {"error": "No scene loaded"})
             no_cache = {"Cache-Control": "no-cache, no-store, must-revalidate"}
             if path == "/api/gpu/metadata":
                 try:
                     pkg = manager.get_gpu_terrain()
                     if pkg is None:
                         return self._send_json(HTTPStatus.NOT_FOUND, {"error": "GPU terrain not available"})
+                    from dem_renderer.points import extract_gpu_terrain_points
                     meta = pkg.metadata_dict()
-                    meta["points"] = active.visible_points
+                    ref_k = float(active.scene.metadata.get("render", {}).get("refraction_k", 0.13)) if active else 0.13
+                    meta["points"] = extract_gpu_terrain_points(
+                        manager.raw_points,
+                        lat0=pkg.lat0, lon0=pkg.lon0,
+                        x0=pkg.x0, y0=pkg.y0, x1=pkg.x1, y1=pkg.y1,
+                        refraction_k=ref_k,
+                    )
                     return self._send_json(HTTPStatus.OK, meta, extra_headers=no_cache)
                 except Exception as exc:
                     return self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"GPU terrain error: {exc}"})
@@ -232,6 +243,20 @@ def make_manager_handler(
                     return self._send(HTTPStatus.OK, "image/jpeg", data, extra_headers=no_cache)
                 except Exception as exc:
                     return self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"GPU foreground texture error: {exc}"})
+            if path.startswith("/api/gpu/patch/"):
+                parts = path.split("/")
+                if len(parts) == 6:
+                    patch_id, asset_name = parts[4], parts[5]
+                    if asset_name in ("fg_texture.jpg", "near_texture.jpg", "near_height.bin"):
+                        data = manager.get_gpu_patch_asset(patch_id, asset_name)
+                        if data is None:
+                            return self._send_json(HTTPStatus.NOT_FOUND, {"error": "GPU patch asset not found"})
+                        ctype = "application/octet-stream" if asset_name.endswith(".bin") else "image/jpeg"
+                        return self._send(HTTPStatus.OK, ctype, data, extra_headers=no_cache)
+                return self._send_json(HTTPStatus.NOT_FOUND, {"error": "Invalid GPU patch path"})
+
+            if active is None:
+                return self._send_json(HTTPStatus.NOT_FOUND, {"error": "No scene loaded"})
             if path == "/api/points":
                 return self._send_json(HTTPStatus.OK, {"points": active.visible_points})
             if path == "/api/image.png":
@@ -279,17 +304,56 @@ def make_manager_handler(
             if body is None:
                 return self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid JSON body"})
 
+            if path == "/api/gpu/stream_patch":
+                try:
+                    center_e = float(body.get("center_e", 0.0))
+                    center_n = float(body.get("center_n", 0.0))
+                    update_fg = bool(body.get("update_fg", True))
+                    update_near = bool(body.get("update_near", False))
+                    origin_lat = float(body["origin_lat"]) if body.get("origin_lat") is not None else None
+                    origin_lon = float(body["origin_lon"]) if body.get("origin_lon") is not None else None
+                    res = manager.stream_gpu_patch(
+                        center_e=center_e,
+                        center_n=center_n,
+                        update_fg=update_fg,
+                        update_near=update_near,
+                        origin_lat=origin_lat,
+                        origin_lon=origin_lon,
+                    )
+                    if not res.get("ok"):
+                        return self._send_json(HTTPStatus.NOT_FOUND, res)
+                    return self._send_json(HTTPStatus.OK, res, extra_headers={"Cache-Control": "no-cache, no-store, must-revalidate"})
+                except Exception as exc:
+                    return self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"Stream patch error: {exc}"})
+
             if path == "/api/gpu/recenter":
                 lat = float(body.get("lat", 23.5))
                 lon = float(body.get("lon", 121.0))
                 alt = float(body.get("alt", 1000.0))
+                alt_mode = str(body.get("alt_mode", "msl"))
+                radius_m = float(body["radius_m"]) if body.get("radius_m") is not None else None
+                haze_density = float(body["haze_density"]) if body.get("haze_density") is not None else None
                 try:
-                    pkg = manager.recenter_gpu_terrain(lat=lat, lon=lon, alt_m=alt)
+                    pkg = manager.recenter_gpu_terrain(
+                        lat=lat,
+                        lon=lon,
+                        alt_m=alt,
+                        alt_mode=alt_mode,
+                        radius_m=radius_m,
+                        haze_density=haze_density,
+                    )
                     if pkg is None:
                         return self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "Failed to recenter GPU terrain"})
                     active = manager.get_active()
+                    from dem_renderer.points import extract_gpu_terrain_points
                     meta = pkg.metadata_dict()
-                    meta["points"] = active.visible_points if active else []
+                    ref_k = float(active.scene.metadata.get("render", {}).get("refraction_k", 0.13)) if active else 0.13
+                    meta["points"] = extract_gpu_terrain_points(
+                        manager.raw_points,
+                        lat0=pkg.lat0, lon0=pkg.lon0,
+                        x0=pkg.x0, y0=pkg.y0, x1=pkg.x1, y1=pkg.y1,
+                        refraction_k=ref_k,
+                    )
                     return self._send_json(HTTPStatus.OK, meta, extra_headers={"Cache-Control": "no-cache, no-store, must-revalidate"})
                 except Exception as exc:
                     return self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"Recenter error: {exc}"})
@@ -370,6 +434,16 @@ def make_handler(
     return make_manager_handler(_StaticMgr(), readonly=True)  # type: ignore[arg-type]
 
 
+class _QuietThreadingHTTPServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer that suppresses noisy tracebacks on client disconnects."""
+
+    def handle_error(self, request, client_address) -> None:
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)):
+            return
+        super().handle_error(request, client_address)
+
+
 def serve_viewer(
     target: Optional[str | Path] = None,
     host: str = "0.0.0.0",
@@ -378,6 +452,7 @@ def serve_viewer(
     readonly: bool = False,
     auth: Optional[tuple[str, str]] = None,
     write_auth: Optional[tuple[str, str]] = None,
+    dem_config: Optional[Path] = None,
 ) -> None:
     initial_file: Optional[Path] = None
     if target is None:
@@ -393,8 +468,9 @@ def serve_viewer(
     manager = SceneManager(
         output_dir=out_dir, project_root=PROJECT_ROOT,
         points_paths=points_paths, initial_scene_file=initial_file,
+        dem_config=dem_config,
     )
-    server = ThreadingHTTPServer(
+    server = _QuietThreadingHTTPServer(
         (host, port),
         make_manager_handler(manager, readonly=readonly, auth=auth, write_auth=write_auth),
     )
@@ -434,12 +510,14 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--readonly", action="store_true", help="Disable rendering and deleting scenes from Web UI")
     p.add_argument("--auth", type=str, default=os.environ.get("DEM_VIEWER_AUTH"), help="Require Basic Auth (user:pass) for all access")
     p.add_argument("--write-auth", type=str, default=os.environ.get("DEM_VIEWER_WRITE_AUTH"), help="Require Basic Auth (user:pass) for render/delete only")
+    p.add_argument("--config", type=str, default=None, help="Path to DEM sources & default range YAML config (default: config/dem_sources.yaml)")
     args = p.parse_args(argv)
 
     pts_paths: Optional[Sequence[Path]] = [] if args.no_points else ([Path(x) for x in args.points] if args.points else None)
     serve_viewer(
         target=args.target, host=args.host, port=args.port, points_paths=pts_paths,
         readonly=args.readonly, auth=_parse_auth_pair(args.auth), write_auth=_parse_auth_pair(args.write_auth),
+        dem_config=Path(args.config) if args.config else None,
     )
 
 

@@ -209,7 +209,11 @@ class SceneManager:
             self.raw_points = []
         self.water_lookup = WaterNameLookup.default()
         self._registry: Optional[DEMRegistry] = None
+        self._registry_mtime: Optional[float] = None
         self._gpu_cache: Dict[str, Any] = {}
+        self._gpu_patches: Dict[str, Dict[str, bytes]] = {}
+        self._gpu_patch_order: List[str] = []
+        self._gpu_patch_seq = 0
 
         if initial_scene_file and initial_scene_file.exists():
             self._load_npz_path(initial_scene_file.resolve())
@@ -228,16 +232,31 @@ class SceneManager:
 
     @property
     def registry(self) -> DEMRegistry:
-        if self._registry is None:
-            self._registry = DEMRegistry.from_yaml(self.dem_config)
-        return self._registry
+        with self._lock:
+            cur_mtime = self.dem_config.stat().st_mtime if self.dem_config.exists() else None
+            if self._registry is None:
+                self._registry = DEMRegistry.from_yaml(self.dem_config)
+                self._registry_mtime = cur_mtime
+            elif cur_mtime is not None and cur_mtime != self._registry_mtime:
+                self._registry = DEMRegistry.from_yaml(self.dem_config)
+                self._registry_mtime = cur_mtime
+                self._gpu_cache.clear()
+            return self._registry
+
+    def get_dem_range_info(self) -> Dict[str, float]:
+        reg = self.registry
+        return {
+            "default_range_m": float(reg.default_range_m),
+            "gpu_radius_m": float(reg.gpu_terrain.radius_m),
+        }
 
     def get_gpu_terrain(self, scene_id: Optional[str] = None) -> Optional[Any]:
         with self._lock:
+            reg = self.registry
             act = self._active
             if act is None and scene_id is None:
-                return None
-            target_id = scene_id or (act.scene_id if act else None)
+                return self._gpu_cache.get("_standalone")
+            target_id = scene_id or (act.scene_id if act else "_standalone")
             if not target_id:
                 return None
             if target_id in self._gpu_cache:
@@ -248,14 +267,14 @@ class SceneManager:
             else:
                 p = self._resolve_scene_path(target_id)
                 if not p.exists():
-                    return None
+                    return self._gpu_cache.get("_standalone")
                 meta = read_npz_metadata_fast(p)
 
             from dem_renderer.gpu_terrain import build_gpu_terrain
             pkg = build_gpu_terrain(
                 scene_id=target_id,
                 meta=meta,
-                registry=self.registry,
+                registry=reg,
                 cache_dir=self.output_dir,
             )
             self._gpu_cache[target_id] = pkg
@@ -266,17 +285,23 @@ class SceneManager:
         lat: float,
         lon: float,
         alt_m: float = 1000.0,
+        alt_mode: str = "msl",
+        radius_m: Optional[float] = None,
+        haze_density: Optional[float] = None,
         scene_id: Optional[str] = None,
     ) -> Optional[Any]:
-        """Dynamically re-center GPU terrain around arbitrary new camera coordinates."""
+        """Dynamically re-center GPU terrain around arbitrary camera coordinates & render settings."""
         with self._lock:
+            reg = self.registry
             act = self._active
-            target_id = scene_id or (act.scene_id if act else "recenter")
+            target_id = scene_id or (act.scene_id if act else "_standalone")
             if act and act.scene_id == target_id:
                 base_meta = dict(act.scene.metadata)
-            else:
+            elif target_id != "_standalone":
                 p = self._resolve_scene_path(target_id)
                 base_meta = read_npz_metadata_fast(p) if p.exists() else {}
+            else:
+                base_meta = {}
 
             cam = dict(base_meta.get("camera", {}))
             cam["lat"] = float(lat)
@@ -284,17 +309,160 @@ class SceneManager:
             cam["altitude_msl_m"] = float(alt_m)
             base_meta["camera"] = cam
 
-            recenter_id = f"{target_id}_lat{lat:.4f}_lon{lon:.4f}"
+            render = dict(base_meta.get("render", {}))
+            if haze_density is not None:
+                render["haze_density"] = max(0.0, float(haze_density))
+            base_meta["render"] = render
+
+            eff_radius: Optional[float] = None
+            if radius_m is not None:
+                eff_radius = max(15_000.0, min(150_000.0, float(radius_m)))
+
+            r_tag = f"_r{int(round(eff_radius))}" if eff_radius is not None else ""
+            recenter_id = f"{target_id}_lat{lat:.4f}_lon{lon:.4f}{r_tag}"
             from dem_renderer.gpu_terrain import build_gpu_terrain
             pkg = build_gpu_terrain(
                 scene_id=recenter_id,
                 meta=base_meta,
-                registry=self.registry,
+                registry=reg,
                 cache_dir=self.output_dir,
+                radius_m=eff_radius,
             )
+            if haze_density is not None:
+                pkg.shading_meta["haze_density"] = max(0.0, float(haze_density))
+
+            if str(alt_mode).lower() == "agl":
+                if pkg.near_height_f32 is not None and pkg.near_height_f32.size > 0:
+                    nh, nw = pkg.near_height_f32.shape
+                    ground = float(pkg.near_height_f32[nh // 2, nw // 2])
+                else:
+                    fh, fw = pkg.height_f32.shape
+                    ground = float(pkg.height_f32[fh // 2, fw // 2])
+                resolved_msl = ground + float(alt_m)
+                pkg.alt0 = resolved_msl
+                pkg.cam_z_enu = resolved_msl
+                pkg.camera_meta["altitude_msl_m"] = resolved_msl
+
             self._gpu_cache[target_id] = pkg
+            self._gpu_cache["_standalone"] = pkg
             self._gpu_cache[recenter_id] = pkg
             return pkg
+
+    def stream_gpu_patch(
+        self,
+        center_e: float,
+        center_n: float,
+        update_fg: bool = True,
+        update_near: bool = False,
+        origin_lat: Optional[float] = None,
+        origin_lon: Optional[float] = None,
+        scene_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Build sliding foreground/near clipmap patches around (center_e, center_n) in current ENU."""
+        with self._lock:
+            pkg = self.get_gpu_terrain(scene_id=scene_id)
+            if pkg is None:
+                return {"ok": False, "error": "GPU terrain not available"}
+            if origin_lat is not None and origin_lon is not None:
+                if abs(pkg.lat0 - float(origin_lat)) > 1e-4 or abs(pkg.lon0 - float(origin_lon)) > 1e-4:
+                    return {"ok": True, "stale": True}
+            reg = self.registry
+            expected_lat0 = pkg.lat0
+            expected_lon0 = pkg.lon0
+            act = self._active
+            target_id = scene_id or (act.scene_id if act else "_standalone")
+
+        from dem_renderer.gpu_terrain import (
+            _encode_north_up_jpeg,
+            build_gpu_fg_patch,
+            build_gpu_near_patch,
+        )
+
+        payload: Dict[str, bytes] = {}
+        fg_bounds_res = None
+        fg_tex_res = None
+        near_bounds_res = None
+        near_h_res = None
+        near_tex_res = None
+
+        if update_fg:
+            fg_bounds_res, fg_tex_res = build_gpu_fg_patch(
+                pkg=pkg,
+                center_e=float(center_e),
+                center_n=float(center_n),
+                registry=reg,
+            )
+            if fg_bounds_res is not None and fg_tex_res is not None:
+                payload["fg_texture.jpg"] = _encode_north_up_jpeg(fg_tex_res, quality=92)
+
+        if update_near:
+            near_bounds_res, near_h_res, near_tex_res = build_gpu_near_patch(
+                pkg=pkg,
+                center_e=float(center_e),
+                center_n=float(center_n),
+                registry=reg,
+            )
+            payload["near_height.bin"] = np.ascontiguousarray(near_h_res, dtype=np.float32).tobytes()
+            if near_tex_res is not None:
+                payload["near_texture.jpg"] = _encode_north_up_jpeg(near_tex_res, quality=90)
+
+        with self._lock:
+            cur_pkg = self._gpu_cache.get(target_id) if target_id else pkg
+            if cur_pkg is None or abs(cur_pkg.lat0 - expected_lat0) > 1e-4 or abs(cur_pkg.lon0 - expected_lon0) > 1e-4:
+                return {"ok": True, "stale": True}
+
+            self._gpu_patch_seq += 1
+            patch_id = f"p{self._gpu_patch_seq}_{int(time.time() * 1000)}"
+            self._gpu_patches[patch_id] = payload
+            self._gpu_patch_order.append(patch_id)
+            while len(self._gpu_patch_order) > 4:
+                old_id = self._gpu_patch_order.pop(0)
+                self._gpu_patches.pop(old_id, None)
+
+            resp: Dict[str, Any] = {
+                "ok": True,
+                "stale": False,
+                "patch_id": patch_id,
+                "origin": {"lat": float(cur_pkg.lat0), "lon": float(cur_pkg.lon0)},
+            }
+            if fg_bounds_res is not None and fg_tex_res is not None:
+                cur_pkg.fg_bounds = fg_bounds_res
+                cur_pkg.fg_texture_rgb = fg_tex_res
+                cur_pkg._bytes_cache["fg_tex_92"] = payload["fg_texture.jpg"]
+                resp["fg_bounds"] = {
+                    "x0": float(fg_bounds_res[0]),
+                    "y0": float(fg_bounds_res[1]),
+                    "x1": float(fg_bounds_res[2]),
+                    "y1": float(fg_bounds_res[3]),
+                    "tex_nx": int(fg_tex_res.shape[1]),
+                    "tex_ny": int(fg_tex_res.shape[0]),
+                }
+            if near_bounds_res is not None and near_h_res is not None:
+                cur_pkg.near_bounds = near_bounds_res
+                cur_pkg.near_height_f32 = near_h_res
+                cur_pkg._bytes_cache["near_height"] = payload["near_height.bin"]
+                nb: Dict[str, Any] = {
+                    "x0": float(near_bounds_res[0]),
+                    "y0": float(near_bounds_res[1]),
+                    "x1": float(near_bounds_res[2]),
+                    "y1": float(near_bounds_res[3]),
+                    "nx": int(near_h_res.shape[1]),
+                    "ny": int(near_h_res.shape[0]),
+                }
+                if near_tex_res is not None:
+                    cur_pkg.near_texture_rgb = near_tex_res
+                    cur_pkg._bytes_cache["near_tex_90"] = payload["near_texture.jpg"]
+                    nb["tex_nx"] = int(near_tex_res.shape[1])
+                    nb["tex_ny"] = int(near_tex_res.shape[0])
+                resp["near_bounds"] = nb
+            return resp
+
+    def get_gpu_patch_asset(self, patch_id: str, asset_name: str) -> Optional[bytes]:
+        with self._lock:
+            entry = self._gpu_patches.get(patch_id)
+            if not entry:
+                return None
+            return entry.get(asset_name)
 
     def _resolve_scene_path(self, scene_id: str) -> Path:
         sid = validate_scene_id(scene_id)
@@ -409,7 +577,8 @@ class SceneManager:
         hfov, vfov = float(params.get("hfov", 60.0)), float(params.get("vfov", 35.0))
         w, h = int(params.get("width", 1280)), int(params.get("height", 720))
         proj = str(params.get("projection", "pinhole"))
-        max_d = float(params.get("max_dist", 80000.0))
+        raw_max_d = params.get("max_dist")
+        max_d = float(raw_max_d) if (raw_max_d is not None and str(raw_max_d).strip() != "") else self.registry.default_range_m
         near_d = float(params.get("near_dist", 24000.0))
         near_r, far_r = float(params.get("near_res", 20.0)), float(params.get("far_res", 60.0))
 
