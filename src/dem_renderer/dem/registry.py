@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Optional, Tuple
 
@@ -15,13 +16,37 @@ from dem_renderer.dem.cog_source import RemoteCOGSource
 from dem_renderer.dem.geotiff_source import LocalGeoTIFFSource
 from dem_renderer.dem.xyz_source import XYZElevationSource
 
+DEFAULT_DEM_RANGE_M = 75_000.0
+
+
+@dataclass(frozen=True)
+class GPUTerrainConfig:
+    """Configurable multi-LOD parameters for real-time WebGL GPU terrain."""
+
+    radius_m: float = DEFAULT_DEM_RANGE_M
+    res_m: float = 40.0
+    tex_res_m: float = 22.5
+    near_radius_m: float = 12_000.0
+    near_res_m: float = 20.0
+    near_tex_res_m: float = 6.0
+    fg_radius_m: float = 4_000.0
+    fg_tex_res_m: float = 2.0
+
 
 class DEMRegistry:
     """Manages prioritized DEM sources and merges them onto requested target grids."""
 
-    def __init__(self, sources: List[DEMSource], cache_dir: Path) -> None:
+    def __init__(
+        self,
+        sources: List[DEMSource],
+        cache_dir: Path,
+        default_range_m: float = DEFAULT_DEM_RANGE_M,
+        gpu_terrain: Optional[GPUTerrainConfig] = None,
+    ) -> None:
         self.sources = sorted(sources, key=lambda s: s.priority, reverse=True)
         self.cache_dir = cache_dir
+        self.default_range_m = max(1_000.0, float(default_range_m))
+        self.gpu_terrain = gpu_terrain or GPUTerrainConfig(radius_m=self.default_range_m)
 
     @classmethod
     def from_yaml(cls, config_path: str | Path, base_dir: Optional[str | Path] = None) -> "DEMRegistry":
@@ -31,6 +56,22 @@ class DEMRegistry:
 
         cache_raw = data.get("cache_dir", "data/cache")
         cache_dir = Path(cache_raw) if Path(cache_raw).is_absolute() else (root / cache_raw)
+
+        default_range_m = max(1_000.0, float(data.get("default_range_m", DEFAULT_DEM_RANGE_M)))
+        gpu_raw = data.get("gpu_terrain") or {}
+        if not isinstance(gpu_raw, dict):
+            gpu_raw = {}
+        gpu_radius_raw = gpu_raw.get("radius_m")
+        gpu_cfg = GPUTerrainConfig(
+            radius_m=max(1_000.0, float(gpu_radius_raw if gpu_radius_raw is not None else default_range_m)),
+            res_m=max(5.0, float(gpu_raw.get("res_m", 40.0))),
+            tex_res_m=max(1.0, float(gpu_raw.get("tex_res_m", 22.5))),
+            near_radius_m=max(1_000.0, float(gpu_raw.get("near_radius_m", 12_000.0))),
+            near_res_m=max(2.0, float(gpu_raw.get("near_res_m", 20.0))),
+            near_tex_res_m=max(0.5, float(gpu_raw.get("near_tex_res_m", 6.0))),
+            fg_radius_m=max(500.0, float(gpu_raw.get("fg_radius_m", 4_000.0))),
+            fg_tex_res_m=max(0.5, float(gpu_raw.get("fg_tex_res_m", 2.0))),
+        )
 
         sources: List[DEMSource] = []
         for item in data.get("sources", []):
@@ -83,7 +124,12 @@ class DEMRegistry:
             else:
                 raise ValueError(f"Unsupported DEM source type: {stype}")
 
-        return cls(sources=sources, cache_dir=cache_dir)
+        return cls(
+            sources=sources,
+            cache_dir=cache_dir,
+            default_range_m=default_range_m,
+            gpu_terrain=gpu_cfg,
+        )
 
     def available_sources(self) -> List[DEMSource]:
         return [s for s in self.sources if s.is_available()]

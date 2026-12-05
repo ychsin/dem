@@ -6,7 +6,7 @@
 
 1. **多來源 DEM 與獨立下載更新工具**
    - `tools/download_tw_dem.py`：自動從政府資料開放平臺（資料集 `35430`）下載台灣內政部 20M DTM，轉換為分塊壓縮 GeoTIFF（EPSG:3826）並記錄 `manifest.json`，未來有更新直接重跑即可。亦支援 `--local-zip` 匯入從 `https://supply2.colife.org.tw/` 申請下載的圖資。
-   - `config/dem_sources.yaml`：支援多來源優先權融合，預設整合本地台灣 20M DTM（優先權 100）與全球免費 AWS Mapzen Terrarium XYZ 高程圖磚（優先權 10，自動磁碟快取），並可自由擴充本地 GeoTIFF、遠端 COG 或自訂 XYZ 圖磚。
+   - `config/dem_sources.yaml`：支援多來源優先權融合，預設整合本地台灣 20M DTM（優先權 100）與全球免費 AWS Mapzen Terrarium XYZ 高程圖磚（優先權 10，自動磁碟快取），並可自由擴充本地 GeoTIFF、遠端 COG 或自訂 XYZ 圖磚。另可於同一設定檔透過 `default_range_m`（預設 `75000.0`，即 75 km）與 `gpu_terrain` 調整 CPU 預設最大視距及 WebGL GPU 3D 地形範圍半徑。
 2. **雙投影相機模型**
    - `--projection pinhole`：針孔透視投影（真實相機鏡頭成像）。
    - `--projection equirectangular`：球面等距角投影（適合超廣角與 360° 全景）。

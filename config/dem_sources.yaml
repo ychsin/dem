@@ -4,6 +4,22 @@
 
 cache_dir: "data/cache"
 
+# DEM 預設範圍設定（公尺，預設 75000 = 75 km）
+# 同時作為 CPU 渲染預設最大視距 (--max-dist) 與 WebGL GPU 3D 模式地形半徑 (±75 km)。
+# 修改後重新執行 dem-render 或重新開啟 GPU 3D 模式即可套用，不需改動程式碼。
+default_range_m: 75000.0
+
+# 進階 GPU 3D 多層地形設定（可選；radius_m 留空或省略時自動套用上方的 default_range_m）
+gpu_terrain:
+  # radius_m: 75000.0        # 若想單獨調整 GPU 3D 地形半徑，可取消註解覆寫
+  res_m: 40.0                # 遠景 DEM 目標解析度 (m；超寬範圍自動依上限縮放以控管記憶體)
+  tex_res_m: 22.5            # 遠景航照目標解析度 (m；上限 4096px)
+  near_radius_m: 12000.0     # 近景 20m DEM + 6m 航照範圍半徑 (±12 km)
+  near_res_m: 20.0
+  near_tex_res_m: 6.0
+  fg_radius_m: 4000.0        # 前景 2m 超高解析航照範圍半徑 (±4 km)
+  fg_tex_res_m: 2.0
+
 sources:
   # 1. 台灣內政部 20M DTM（透過 tools/download_tw_dem.py 自動下載與更新）
   - name: "taiwan_moi_20m"

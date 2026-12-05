@@ -40,7 +40,12 @@ def build_parser() -> argparse.ArgumentParser:
         default="pinhole",
         help="Camera projection model",
     )
-    p.add_argument("--max-dist", type=float, default=100_000.0, help="Max view distance (m)")
+    p.add_argument(
+        "--max-dist",
+        type=float,
+        default=None,
+        help="Max view distance in meters (default: default_range_m in config/dem_sources.yaml, 75000m)",
+    )
     p.add_argument("--near-dist", type=float, default=28_000.0, help="Near high-res grid radius (m)")
     p.add_argument("--near-res", type=float, default=20.0, help="Near grid resolution (m)")
     p.add_argument("--far-res", type=float, default=60.0, help="Far grid resolution (m)")
@@ -192,8 +197,12 @@ def main(argv: list[str] | None = None) -> None:
         else:
             water_mask = WaterMask.default()
 
+    cfg_path = Path(args.config)
+    registry = DEMRegistry.from_yaml(cfg_path)
+    max_dist_m = float(args.max_dist) if args.max_dist is not None else registry.default_range_m
+
     opts = RenderOptions(
-        max_distance_m=args.max_dist,
+        max_distance_m=max_dist_m,
         near_distance_m=args.near_dist,
         near_res_m=args.near_res,
         far_res_m=args.far_res,
@@ -201,10 +210,8 @@ def main(argv: list[str] | None = None) -> None:
         shading=shading_cfg,
     )
 
-    cfg_path = Path(args.config)
-    registry = DEMRegistry.from_yaml(cfg_path)
     avail = [s.name for s in registry.available_sources()]
-    print(f"[DEM] Available sources (priority order): {avail}")
+    print(f"[DEM] Available sources (priority order): {avail} | range={max_dist_m:.0f}m")
     print(
         f"[Camera] ({cam.lat:.5f}, {cam.lon:.5f}) alt={cam.altitude_m}m ({cam.altitude_mode}) "
         f"az={cam.azimuth_deg}° el={cam.elevation_deg}° fov={cam.hfov_deg}°x{cam.vfov_deg}° "

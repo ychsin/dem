@@ -120,10 +120,11 @@ def _build_single_layer(
     span_x = max(res_m * 4.0, e_max - e_min)
     span_y = max(res_m * 4.0, n_max - n_min)
 
-    # Cap resolution slightly if needed to stay within comfortable RAM on 7 GB machines
-    eff_res = max(res_m, span_x / max_cells_per_axis, span_y / max_cells_per_axis)
-    nx = int(np.ceil(span_x / eff_res)) + 1
-    ny = int(np.ceil(span_y / eff_res)) + 1
+    # Cap resolution so node count (intervals + 1) strictly stays <= max_cells_per_axis
+    max_intervals = max(1, max_cells_per_axis - 1)
+    eff_res = max(res_m, span_x / max_intervals, span_y / max_intervals)
+    nx = min(max_cells_per_axis, int(np.ceil(span_x / eff_res - 1e-9)) + 1)
+    ny = min(max_cells_per_axis, int(np.ceil(span_y / eff_res - 1e-9)) + 1)
     dx = eff_res
     dy = eff_res
 
@@ -169,9 +170,10 @@ def _build_single_layer(
     rgb_texture = None
     if ortho_source is not None:
         target_tex_res = float(tex_res_m) if tex_res_m is not None else float(eff_res)
-        eff_tex_res = max(target_tex_res, span_x / max_tex_cells_per_axis, span_y / max_tex_cells_per_axis)
-        tex_nx = int(np.ceil(span_x / eff_tex_res)) + 1
-        tex_ny = int(np.ceil(span_y / eff_tex_res)) + 1
+        max_tex_intervals = max(1, max_tex_cells_per_axis - 1)
+        eff_tex_res = max(target_tex_res, span_x / max_tex_intervals, span_y / max_tex_intervals)
+        tex_nx = min(max_tex_cells_per_axis, int(np.ceil(span_x / eff_tex_res - 1e-9)) + 1)
+        tex_ny = min(max_tex_cells_per_axis, int(np.ceil(span_y / eff_tex_res - 1e-9)) + 1)
         tex_transform = Affine(
             eff_tex_res, 0.0, e_min - 0.5 * eff_tex_res,
             0.0, -eff_tex_res, n_min + (tex_ny - 0.5) * eff_tex_res,
@@ -201,7 +203,7 @@ def build_nested_grids(
     cam: CameraSpec,
     enu: LocalENU,
     registry: DEMRegistry,
-    max_distance_m: float = 100_000.0,
+    max_distance_m: float = 75_000.0,
     near_distance_m: float = 28_000.0,
     near_res_m: float = 20.0,
     far_res_m: float = 60.0,

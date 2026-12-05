@@ -25,7 +25,7 @@ from dem_renderer.water import WaterMask
 
 @dataclass
 class RenderOptions:
-    max_distance_m: float = 100_000.0
+    max_distance_m: float = 75_000.0
     near_distance_m: float = 28_000.0
     near_res_m: float = 20.0
     far_res_m: float = 60.0
