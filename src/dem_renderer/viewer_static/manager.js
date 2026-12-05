@@ -13,18 +13,17 @@
   const renderStatusText = document.getElementById("renderStatusText");
   const renderLogBox = document.getElementById("renderLogBox");
 
-  const PRESETS = {
-    yushan: { name: "yushan_view", proj: "pinhole", lat: 23.4875, lon: 120.9594, alt: 3860, altMode: "msl", az: 185, el: 0, hfov: 65, vfov: 38, w: 1920, h: 1080, maxDist: 80000 },
-    taipei101: { name: "taipei101_pano", proj: "equirectangular", lat: 25.03396, lon: 121.56447, alt: 400, altMode: "msl", az: 200, el: -2, hfov: 360, vfov: 45, w: 3600, h: 450, maxDist: 80000 },
-    hehuan: { name: "hehuan_pano", proj: "equirectangular", lat: 24.1425, lon: 121.2715, alt: 3425, altMode: "msl", az: 180, el: -2, hfov: 180, vfov: 45, w: 2400, h: 600, maxDist: 90000 },
-    sunmoon: { name: "sunmoon_lake", proj: "pinhole", lat: 23.8685, lon: 120.9278, alt: 920, altMode: "msl", az: 220, el: -6, hfov: 70, vfov: 40, w: 1920, h: 1080, maxDist: 70000 },
-  };
-
   let scenesCache = [];
   let pollTimer = null;
   let lastJobState = "idle";
   let isReadonly = false;
-  let defaultRangeM = 75000;
+  let lastAutoName = "";
+
+  const rfName = document.getElementById("rfName");
+  const rfWidth = document.getElementById("rfWidth");
+  const rfHeight = document.getElementById("rfHeight");
+  const rfVfov = document.getElementById("rfVfov");
+  const renderCamSummary = document.getElementById("renderCamSummary");
 
   async function apiJson(url, opts) {
     const resp = await fetch(url, opts);
@@ -36,6 +35,8 @@
   function applyReadonlyUI(ro) {
     isReadonly = Boolean(ro);
     btnNewRender.style.display = isReadonly ? "none" : "";
+    const btnCamRender = document.getElementById("btnCamRender");
+    if (btnCamRender) btnCamRender.style.display = isReadonly ? "none" : "";
   }
 
   async function refreshScenes() {
@@ -121,25 +122,45 @@
     }
   }
 
-  function fillForm(p) {
-    if (p.name) document.getElementById("rfName").value = p.name;
-    if (p.colorMode) document.getElementById("rfColorMode").value = p.colorMode;
-    if (p.orthoQuality) document.getElementById("rfOrthoQuality").value = p.orthoQuality;
-    if (p.proj) document.getElementById("rfProj").value = p.proj;
-    if (p.lat != null) document.getElementById("rfLat").value = Number(p.lat).toFixed(5);
-    if (p.lon != null) document.getElementById("rfLon").value = Number(p.lon).toFixed(5);
-    if (p.alt != null) document.getElementById("rfAlt").value = Math.round(Number(p.alt));
-    if (p.altMode) document.getElementById("rfAltMode").value = p.altMode;
-    if (p.az != null) document.getElementById("rfAz").value = p.az;
-    if (p.el != null) document.getElementById("rfEl").value = p.el;
-    if (p.hfov != null) document.getElementById("rfHfov").value = p.hfov;
-    if (p.vfov != null) document.getElementById("rfVfov").value = p.vfov;
-    if (p.w != null) document.getElementById("rfWidth").value = p.w;
-    if (p.h != null) document.getElementById("rfHeight").value = p.h;
-    if (p.maxDist != null) document.getElementById("rfMaxDist").value = p.maxDist;
-    if (p.haze != null) document.getElementById("rfHaze").value = p.haze;
-    if (p.water != null) document.getElementById("rfWater").checked = Boolean(p.water);
+  function buildSuggestedName(st) {
+    if (st.suggestedName) return st.suggestedName;
+    const info = window.demViewer?.getCurrentInfo();
+    const rawBase = (info?.active_scene_id || "view").replace(/_gpu.*$/, "").replace(/_az\d+.*$/, "");
+    return `${rawBase}_az${Math.round(st.az)}_el${Math.round(st.el)}`;
   }
+
+  function renderCameraSummaryInModal() {
+    if (!renderCamSummary || !window.cameraStore) return;
+    const st = window.cameraStore.get();
+    const altLabel = `${Math.round(st.alt)} m ${st.altMode.toUpperCase()}`;
+    const hazeLabel = st.haze === "" ? "預設" : (Number(st.haze) <= 0.001 ? "關閉" : st.haze);
+    const projLabel = st.proj === "equirectangular" ? "全景" : "透視";
+    renderCamSummary.innerHTML = `
+      <div><strong>📍 ${st.lat.toFixed(5)}, ${st.lon.toFixed(5)}</strong> · ${altLabel}</div>
+      <div style="color:#94a3b8;">🧭 方位 ${st.az.toFixed(1)}° · 仰角 ${st.el.toFixed(1)}° · 視野 ${st.hfov}°×${st.vfov}° (${projLabel}) · 視距 ${Math.round(st.maxDist / 1000)} km · 霧 ${hazeLabel}</div>
+    `;
+  }
+
+  function openRenderModal() {
+    if (typeof window.syncCameraFromPanel === "function") {
+      window.syncCameraFromPanel();
+    }
+    if (window.cameraStore) {
+      const st = window.cameraStore.get();
+      if (rfWidth) rfWidth.value = st.outWidth;
+      if (rfHeight) rfHeight.value = st.outHeight;
+      if (rfVfov) rfVfov.value = st.vfov;
+      const autoName = buildSuggestedName(st);
+      if (rfName && (!rfName.value.trim() || rfName.value === lastAutoName)) {
+        rfName.value = autoName;
+        lastAutoName = autoName;
+      }
+      renderCameraSummaryInModal();
+    }
+    renderModal.classList.add("open");
+    pollRenderStatus();
+  }
+  window.openRenderModal = openRenderModal;
 
   function updateJobUI(st) {
     const running = st.state === "running";
@@ -186,190 +207,96 @@
   document.getElementById("btnCloseScenes").onclick = () => scenesModal.classList.remove("open");
   document.getElementById("btnRefreshScenes").onclick = refreshScenes;
 
-  btnNewRender.onclick = () => { renderModal.classList.add("open"); pollRenderStatus(); };
-  renderBanner.onclick = () => { renderModal.classList.add("open"); pollRenderStatus(); };
+  btnNewRender.onclick = () => openRenderModal();
+  renderBanner.onclick = () => openRenderModal();
   document.getElementById("btnCloseRender").onclick = () => renderModal.classList.remove("open");
 
-  document.getElementById("presetSelect").onchange = (e) => {
-    const p = PRESETS[e.target.value];
-    if (p) fillForm(p);
-  };
-  document.getElementById("btnFillCurrent").onclick = () => {
-    const info = window.demViewer.getCurrentInfo();
-    const c = info?.metadata?.camera, r = info?.metadata?.render || {};
-    if (!c) return;
-    fillForm({
-      name: `${info.active_scene_id || "scene"}_new`,
-      colorMode: r.color_mode || "orthophoto",
-      proj: c.projection,
-      lat: c.lat, lon: c.lon, alt: c.altitude_msl_m, altMode: "msl",
-      az: c.azimuth_deg, el: c.elevation_deg, hfov: c.hfov_deg, vfov: c.vfov_deg,
-      w: info.width, h: info.height, maxDist: r.max_distance_m || defaultRangeM,
-      haze: r.haze_density ?? "",
-    });
-  };
-
-  const applyGpuViewParams = (directRender = false) => {
-    let p = typeof window.getGpuViewParams === "function" ? window.getGpuViewParams() : null;
-    if (!p) {
-      const info = window.demViewer?.getCurrentInfo();
-      const c = info?.metadata?.camera;
-      if (c) {
-        p = {
-          lat: c.lat, lon: c.lon, alt: c.altitude_msl_m, altMode: "msl",
-          az: c.azimuth_deg, el: c.elevation_deg, hfov: c.hfov_deg, vfov: c.vfov_deg,
-          proj: c.projection, scene_id: info.active_scene_id || "scene",
-          maxDist: info?.metadata?.render?.max_distance_m || defaultRangeM,
-        };
-      }
-    }
-    if (!p) {
-      alert("尚未取得 GPU 視角資料，請先開啟「🚀 GPU 3D 即時模式」旋轉或漫遊至喜好的視角。");
-      return false;
-    }
-
-    const cleanAz = Number((((p.az % 360) + 360) % 360).toFixed(1));
-    const cleanEl = Number(Math.max(-89.9, Math.min(89.9, p.el)).toFixed(1));
-    const cleanHfov = Math.max(5, Math.min(170, Math.round(p.hfov)));
-    const cleanVfov = Math.max(5, Math.min(170, Math.round(p.vfov || (cleanHfov * 9 / 16))));
-    const cleanMaxDist = Math.round(Math.max(1000, Math.min(250000, p.maxDist || defaultRangeM)));
-
-    const azStr = Math.round(cleanAz);
-    const elStr = Math.round(cleanEl);
-    const sceneBase = (p.scene_id || "gpu").replace(/_gpu.*$/, "").replace(/_new.*$/, "");
-    const baseName = `${sceneBase}_gpu_az${azStr}_el${elStr}`;
-
-    fillForm({
-      name: baseName,
-      colorMode: "orthophoto",
-      orthoQuality: "ultra",
-      proj: p.proj || "pinhole",
-      lat: p.lat,
-      lon: p.lon,
-      alt: p.alt,
-      altMode: "msl",
-      az: cleanAz,
-      el: cleanEl,
-      hfov: cleanHfov,
-      vfov: cleanVfov,
-      w: 1920,
-      h: 1080,
-      maxDist: cleanMaxDist,
-      haze: p.haze != null && !isNaN(p.haze) ? Number(Number(p.haze).toFixed(2)) : "",
-      water: true,
-    });
-
-    if (directRender) {
-      renderModal.classList.add("open");
-      renderStatusText.textContent = "🚀 套用 GPU 視角參數中，準備啟動 CPU 渲染...";
-      renderStatusText.style.color = "#38bdf8";
-      setTimeout(() => {
-        if (typeof renderForm.requestSubmit === "function") {
-          renderForm.requestSubmit();
-        } else {
-          document.getElementById("btnStartRender").click();
-        }
-      }, 50);
-    }
-    return true;
-  };
-
-  const btnFillGpuAndRender = document.getElementById("btnFillGpuAndRender");
-  if (btnFillGpuAndRender) {
-    btnFillGpuAndRender.onclick = () => applyGpuViewParams(true);
-  }
-  const btnFillGpu = document.getElementById("btnFillGpu");
-  if (btnFillGpu) {
-    btnFillGpu.onclick = () => applyGpuViewParams(false);
-  }
-  function getRenderFormParams() {
-    const lat = parseFloat(document.getElementById("rfLat").value);
-    const lon = parseFloat(document.getElementById("rfLon").value);
-    const alt = parseFloat(document.getElementById("rfAlt").value);
-    const altMode = document.getElementById("rfAltMode")?.value || "msl";
-    const az = parseFloat(document.getElementById("rfAz").value);
-    const el = parseFloat(document.getElementById("rfEl").value);
-    const hfov = parseFloat(document.getElementById("rfHfov").value);
-    const proj = document.getElementById("rfProj").value === "equirectangular" ? 1 : 0;
-    const maxDistRaw = document.getElementById("rfMaxDist")?.value;
-    const maxDist = maxDistRaw !== "" && maxDistRaw != null ? parseFloat(maxDistRaw) : null;
-    const hazeRaw = document.getElementById("rfHaze")?.value;
-    const haze = hazeRaw !== "" && hazeRaw != null ? parseFloat(hazeRaw) : null;
-
-    if (isNaN(lat) || isNaN(lon) || isNaN(alt) || isNaN(az) || isNaN(el)) {
-      return null;
-    }
-    return {
-      lat,
-      lon,
-      alt,
-      altMode,
-      az,
-      el,
-      hfov: isNaN(hfov) ? 65 : hfov,
-      proj,
-      maxDist: maxDist != null && !isNaN(maxDist) ? maxDist : null,
-      haze: haze != null && !isNaN(haze) ? haze : null,
-    };
-  }
-  window.getRenderFormParams = getRenderFormParams;
-
-  const btnApplyFormToGpu = document.getElementById("btnApplyFormToGpu");
-  if (btnApplyFormToGpu) {
-    btnApplyFormToGpu.onclick = async () => {
-      const params = getRenderFormParams();
-      if (!params) {
-        alert("請先在表單中輸入有效的經緯度、高度與視角數值");
-        return;
-      }
-
+  const btnEditCam = document.getElementById("btnEditCameraFromModal");
+  if (btnEditCam) {
+    btnEditCam.onclick = () => {
       renderModal.classList.remove("open");
+      if (typeof window.focusCameraPanel === "function") window.focusCameraPanel();
+    };
+  }
 
-      if (typeof window.applyCameraParamsToGpu === "function") {
-        await window.applyCameraParamsToGpu(params);
+  document.querySelectorAll(".out-preset").forEach((btn) => {
+    btn.onclick = () => {
+      const w = Number(btn.dataset.w);
+      const h = Number(btn.dataset.h);
+      const proj = btn.dataset.proj || "pinhole";
+      const patch = { outWidth: w, outHeight: h, proj };
+      if (btn.dataset.hfov) patch.hfov = Number(btn.dataset.hfov);
+      if (btn.dataset.vfov) patch.vfov = Number(btn.dataset.vfov);
+      if (window.cameraStore) {
+        window.cameraStore.set(patch, { source: "modal-preset" });
+        const st = window.cameraStore.get();
+        if (rfWidth) rfWidth.value = st.outWidth;
+        if (rfHeight) rfHeight.value = st.outHeight;
+        if (rfVfov) rfVfov.value = st.vfov;
+        renderCameraSummaryInModal();
+        if (window.demViewer?.isGpuMode?.() && typeof window.applyCameraParamsToGpu === "function") {
+          window.applyCameraParamsToGpu(st);
+        }
+      }
+    };
+  });
+
+  const syncOutputDims = () => {
+    if (!window.cameraStore) return;
+    const w = Number(rfWidth?.value);
+    const h = Number(rfHeight?.value);
+    if (w >= 64 && h >= 64) {
+      window.cameraStore.set({ outWidth: w, outHeight: h }, { source: "modal-dims" });
+      if (rfVfov) rfVfov.value = window.cameraStore.get().vfov;
+      renderCameraSummaryInModal();
+    }
+  };
+  if (rfWidth) rfWidth.onchange = syncOutputDims;
+  if (rfHeight) rfHeight.onchange = syncOutputDims;
+  if (rfVfov) {
+    rfVfov.onchange = () => {
+      const v = Number(rfVfov.value);
+      if (window.cameraStore && isFinite(v) && v >= 5) {
+        window.cameraStore.set({ vfov: v }, { source: "modal-vfov" });
+        renderCameraSummaryInModal();
       }
     };
   }
-  window.renderGpuCurrentView = () => applyGpuViewParams(true);
-  document.getElementById("btnFlyToSelected").onclick = () => {
-    const sel = window.demViewer.getCurrentSelection();
-    if (!sel) { alert("請先在畫面上移動滑鼠或輕點選取一個地面位置或三角點"); return; }
-    const baseName = sel.point ? sel.point.name.replace(/[^\w\u4e00-\u9fff-]/g, "").slice(0, 16) : "point_view";
-    fillForm({
-      name: `${baseName || "view"}_${Math.round(sel.elev)}m`,
-      lat: sel.lat, lon: sel.lon, alt: 15, altMode: "agl",
-      az: Math.round((sel.az + 180) % 360), el: -2,
-    });
-  };
+
+  window.addEventListener("camera-store-changed", () => {
+    if (renderModal.classList.contains("open")) renderCameraSummaryInModal();
+  });
 
   renderForm.onsubmit = async (e) => {
     e.preventDefault();
+    const st = window.cameraStore ? window.cameraStore.get() : null;
+    if (!st) return;
     const payload = {
-      name: document.getElementById("rfName").value.trim(),
+      name: rfName.value.trim(),
       color_mode: document.getElementById("rfColorMode").value,
       imagery_quality: document.getElementById("rfOrthoQuality").value,
-      projection: document.getElementById("rfProj").value,
-      lat: Number(document.getElementById("rfLat").value),
-      lon: Number(document.getElementById("rfLon").value),
-      alt: Number(document.getElementById("rfAlt").value),
-      alt_mode: document.getElementById("rfAltMode").value,
-      azimuth: Number(document.getElementById("rfAz").value),
-      elevation: Number(document.getElementById("rfEl").value),
-      hfov: Number(document.getElementById("rfHfov").value),
-      vfov: Number(document.getElementById("rfVfov").value),
-      width: Number(document.getElementById("rfWidth").value),
-      height: Number(document.getElementById("rfHeight").value),
-      max_dist: Number(document.getElementById("rfMaxDist").value),
-      haze_density: document.getElementById("rfHaze").value,
+      projection: st.proj,
+      lat: Number(st.lat),
+      lon: Number(st.lon),
+      alt: Number(st.alt),
+      alt_mode: st.altMode,
+      azimuth: Number(st.az),
+      elevation: Number(st.el),
+      hfov: Number(st.hfov),
+      vfov: Number(rfVfov.value),
+      width: Number(rfWidth.value),
+      height: Number(rfHeight.value),
+      max_dist: Number(st.maxDist),
+      haze_density: st.haze === "" ? "" : String(st.haze),
       water_enabled: document.getElementById("rfWater").checked,
     };
     try {
-      const st = await apiJson("/api/render", {
+      const job = await apiJson("/api/render", {
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
-      lastJobState = st.state;
-      updateJobUI(st);
+      lastJobState = job.state;
+      updateJobUI(job);
       ensurePolling();
     } catch (err) {
       renderStatusText.textContent = err.message;
@@ -387,16 +314,6 @@
 
   window.addEventListener("dem-scene-loaded", (ev) => {
     applyReadonlyUI(ev.detail?.readonly);
-    if (ev.detail?.default_range_m != null) {
-      const cfgRange = Math.round(Number(ev.detail.default_range_m));
-      if (Number.isFinite(cfgRange) && cfgRange >= 500) {
-        const rfMaxDist = document.getElementById("rfMaxDist");
-        if (rfMaxDist && Number(rfMaxDist.value) === defaultRangeM) {
-          rfMaxDist.value = cfgRange;
-        }
-        defaultRangeM = cfgRange;
-      }
-    }
     refreshScenes();
   });
 

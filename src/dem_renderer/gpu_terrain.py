@@ -159,6 +159,7 @@ def build_gpu_terrain(
     near_tex_res_m: Optional[float] = None,
     fg_radius_m: Optional[float] = None,
     fg_tex_res_m: Optional[float] = None,
+    min_cache_mtime: Optional[float] = None,
 ) -> GPUTerrainPackage:
     """Build or load cached 3-level nested clipmap GPU terrain package."""
     gpu_cfg = getattr(registry, "gpu_terrain", None) or GPUTerrainConfig(radius_m=DEFAULT_DEM_RANGE_M)
@@ -177,7 +178,13 @@ def build_gpu_terrain(
         cache_path = cache_dir / f"{scene_id}.gpu_cache.npz"
         if cache_path.exists():
             try:
-                pkg = _load_cached_gpu_terrain(scene_id, cache_path, meta, expected_radius_m=r)
+                pkg = _load_cached_gpu_terrain(
+                    scene_id,
+                    cache_path,
+                    meta,
+                    expected_radius_m=r,
+                    min_mtime=min_cache_mtime,
+                )
                 if pkg is not None:
                     return pkg
             except Exception:
@@ -296,11 +303,12 @@ def build_gpu_terrain(
         refraction_k=refraction_k,
     )
 
-    if cache_dir is not None:
+    if cache_dir is not None and grid.sources_used:
         try:
             cache_path = cache_dir / f"{scene_id}.gpu_cache.npz"
             save_kw: Dict[str, Any] = {
                 "version": np.array([GPU_CACHE_VERSION], dtype=np.int32),
+                "origin": np.array([pkg.lat0, pkg.lon0], dtype=np.float64),
                 "height": pkg.height_f32,
                 "texture": pkg.texture_rgb,
                 "bounds": np.array([
@@ -329,7 +337,10 @@ def _load_cached_gpu_terrain(
     cache_path: Path,
     meta: Dict[str, Any],
     expected_radius_m: Optional[float] = None,
+    min_mtime: Optional[float] = None,
 ) -> Optional[GPUTerrainPackage]:
+    if min_mtime is not None and cache_path.stat().st_mtime < min_mtime:
+        return None
     with np.load(cache_path, allow_pickle=False) as d:
         ver = int(d["version"][0]) if "version" in d else 1
         if ver < GPU_CACHE_VERSION:
@@ -343,17 +354,30 @@ def _load_cached_gpu_terrain(
             cached_r = abs(float(b[0]))
             if abs(cached_r - expected_radius_m) > 500.0:
                 return None
-        near_bounds = tuple(float(v) for v in d["near_bounds"]) if "near_bounds" in d else None
-        near_h = d["near_height"] if "near_height" in d else None
-        near_t = d["near_texture"] if "near_texture" in d else None
-        fg_bounds = tuple(float(v) for v in d["fg_bounds"]) if "fg_bounds" in d else None
-        fg_t = d["fg_texture"] if "fg_texture" in d else None
 
         cam = meta.get("camera", {})
         render = meta.get("render", {})
         lat = float(cam.get("lat", 23.4875))
         lon = float(cam.get("lon", 120.9594))
         alt_msl = float(cam.get("altitude_msl_m", 3860.0))
+        refraction_k = float(render.get("refraction_k", 0.13))
+
+        # Reject stale cache generated for a different geographic origin
+        if "lat" in cam and "lon" in cam:
+            if "origin" in d:
+                c_lat, c_lon = float(d["origin"][0]), float(d["origin"][1])
+                if abs(c_lat - lat) > 1e-4 or abs(c_lon - lon) > 1e-4:
+                    return None
+            else:
+                expected_r_eff = LocalENU(lat, lon, refraction_k=refraction_k).r_eff
+                if abs(float(b[10]) - expected_r_eff) > 10.0:
+                    return None
+
+        near_bounds = tuple(float(v) for v in d["near_bounds"]) if "near_bounds" in d else None
+        near_h = d["near_height"] if "near_height" in d else None
+        near_t = d["near_texture"] if "near_texture" in d else None
+        fg_bounds = tuple(float(v) for v in d["fg_bounds"]) if "fg_bounds" in d else None
+        fg_t = d["fg_texture"] if "fg_texture" in d else None
         shading_meta = {
             "haze_distance_m": float(render.get("haze_distance_m", 110000.0)),
             "haze_density": float(render.get("haze_density", 0.5)),

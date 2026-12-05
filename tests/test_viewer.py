@@ -697,6 +697,143 @@ def test_gpu_standalone_recenter_without_active_scene(tmp_path):
         srv.server_close()
 
 
+def test_viewer_static_dom_and_unified_camera():
+    """Verify static frontend DOM IDs match JS references and unified camera UI is intact."""
+    import re
+    from pathlib import Path
+
+    static_dir = Path(__file__).resolve().parents[1] / "src" / "dem_renderer" / "viewer_static"
+    html = (static_dir / "index.html").read_text(encoding="utf-8")
+    app_js = (static_dir / "app.js").read_text(encoding="utf-8")
+    mgr_js = (static_dir / "manager.js").read_text(encoding="utf-8")
+    gpu_js = (static_dir / "gpu_viewer.js").read_text(encoding="utf-8")
+
+    html_ids = set(re.findall(r'id="([^"]+)"', html))
+    for name, src in [("app.js", app_js), ("manager.js", mgr_js)]:
+        refs = set(re.findall(r'getElementById\("([^"]+)"\)', src))
+        missing = sorted(refs - html_ids)
+        assert not missing, f"{name} references missing DOM IDs: {missing}"
+
+    assert "window.cameraStore" in app_js
+    assert "setViewMode" in app_js
+    assert "computeOutputFrame" in gpu_js
+    assert "drawSafeFrame" in gpu_js
+    assert "renderCamSummary" in html_ids
+    assert "btnFillGpuAndRender" not in html_ids
+    assert "btnApplyFormToGpu" not in html_ids
+
+
+
+def test_japan_gsi_triangulation_parser_and_dem_decode():
+    """Verify GSI cp GeoJSON parsing, grade classification, and GSI DEM PNG decoding."""
+    import importlib.util
+    import io
+    import json
+    from pathlib import Path
+    from PIL import Image
+
+    tool_path = Path(__file__).resolve().parents[1] / "tools" / "download_jp_triangulation.py"
+    spec = importlib.util.spec_from_file_location("download_jp_triangulation", tool_path)
+    mod = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(mod)
+
+    # Encode 3776.24 m -> val = 377624 = (5 << 16) | (195 << 8) | 24
+    val = 377624
+    rgb = np.zeros((256, 256, 3), dtype=np.uint8)
+    rgb[:, :, 0] = (val >> 16) & 0xFF
+    rgb[:, :, 1] = (val >> 8) & 0xFF
+    rgb[:, :, 2] = val & 0xFF
+    # Mark one pixel as GSI nodata (128, 0, 0)
+    rgb[0, 0] = [128, 0, 0]
+    buf = io.BytesIO()
+    Image.fromarray(rgb, mode="RGB").save(buf, format="PNG")
+    dem = mod.decode_gsi_dem_png(buf.getvalue())
+    assert dem is not None
+    assert np.isnan(dem[0, 0])
+    assert dem[128, 128] == pytest.approx(3776.24, abs=0.02)
+
+    sample_geo = {
+        "type": "FeatureCollection",
+        "features": [
+            {
+                "type": "Feature",
+                "geometry": {"type": "Point", "coordinates": [138.72736536, 35.360628]},
+                "properties": {
+                    "基準点種別": "二等三角点",
+                    "点名": "富士山",
+                    "基準点コード": "TR25338053803",
+                    "点番号": "",
+                    "成果状態": "正常",
+                },
+            },
+            {
+                "type": "Feature",
+                "geometry": {"type": "Point", "coordinates": [138.7273035, 35.36077131]},
+                "properties": {
+                    "基準点種別": "電子基準点",
+                    "点名": "富士山",
+                    "基準点コード": "EL05338053801",
+                    "点番号": "021100",
+                    "成果状態": "正常",
+                },
+            },
+        ],
+    }
+    tx, ty = mod.lonlat_to_tile_xy(138.72736536, 35.360628, 12)
+    pts = mod.parse_gsi_cp_geojson(
+        json.dumps(sample_geo).encode("utf-8"),
+        include_grades={1, 2, 3},
+        dem_arr=dem,
+        tile_xyz=(tx, ty, 12),
+    )
+    assert len(pts) == 1
+    assert pts[0]["name"] == "富士山"
+    assert pts[0]["grade"] == 2
+    assert pts[0]["status_code"] == "V"
+    assert pts[0]["elev"] == pytest.approx(3776.2, abs=0.1)
+
+
+def test_gpu_cache_rejects_stale_origin_and_older_mtime(tmp_path):
+    """Ensure _load_cached_gpu_terrain rejects caches from wrong coordinates or older than scene."""
+    from dem_renderer.geo.enu import LocalENU
+    from dem_renderer.gpu_terrain import GPU_CACHE_VERSION, _load_cached_gpu_terrain
+
+    cache_path = tmp_path / "kamikochi.gpu_cache.npz"
+    # Simulate legacy v2 cache created at lat=0, lon=0 (equator ocean) without 'origin' key
+    equator_r_eff = LocalENU(0.0, 0.0).r_eff
+    np.savez_compressed(
+        cache_path,
+        version=np.array([GPU_CACHE_VERSION], dtype=np.int32),
+        height=np.zeros((16, 16), dtype=np.float32),
+        texture=np.zeros((16, 16, 3), dtype=np.uint8),
+        bounds=np.array([-75240.0, -75240.0, 75240.0, 75240.0, -392.0, 0.0, 16, 16, 100.0, 100.0, equator_r_eff]),
+    )
+    meta_jp = {
+        "camera": {"lat": 36.24357, "lon": 137.62946, "altitude_msl_m": 2368.0},
+        "render": {"refraction_k": 0.13},
+    }
+    # Must reject because cached r_eff (lat=0) does not match lat=36.24357
+    assert _load_cached_gpu_terrain("kamikochi", cache_path, meta_jp, expected_radius_m=75240.0) is None
+
+    # Cache with explicit matching origin passes when mtime is fresh, fails when min_mtime is newer
+    jp_r_eff = LocalENU(36.24357, 137.62946).r_eff
+    np.savez_compressed(
+        cache_path,
+        version=np.array([GPU_CACHE_VERSION], dtype=np.int32),
+        origin=np.array([36.24357, 137.62946], dtype=np.float64),
+        height=np.full((16, 16), 2500.0, dtype=np.float32),
+        texture=np.zeros((16, 16, 3), dtype=np.uint8),
+        bounds=np.array([-75240.0, -75240.0, 75240.0, 75240.0, 1500.0, 3180.0, 16, 16, 100.0, 100.0, jp_r_eff]),
+    )
+    mtime = cache_path.stat().st_mtime
+    assert _load_cached_gpu_terrain("kamikochi", cache_path, meta_jp, expected_radius_m=75240.0, min_mtime=mtime - 5.0) is not None
+    assert _load_cached_gpu_terrain("kamikochi", cache_path, meta_jp, expected_radius_m=75240.0, min_mtime=mtime + 5.0) is None
+    # Different origin (e.g., Mt. Fuji) must also be rejected
+    meta_fuji = {"camera": {"lat": 35.5225, "lon": 138.7580, "altitude_msl_m": 900.0}, "render": {"refraction_k": 0.13}}
+    assert _load_cached_gpu_terrain("kamikochi", cache_path, meta_fuji, expected_radius_m=75240.0) is None
+
+
 
 
 

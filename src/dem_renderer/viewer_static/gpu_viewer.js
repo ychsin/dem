@@ -72,7 +72,9 @@ class GPUViewer {
     this.azimuth = 185.0 * (Math.PI / 180.0);
     this.elevation = 0.0;
     this.hfov = 65.0 * (Math.PI / 180.0);
+    this.eqVfov = 45.0 * (Math.PI / 180.0);
     this.projection = 0;
+    this.safeFrame = { enabled: true, width: 1920, height: 1080 };
 
     this.keys = {};
     this.isDragging = false;
@@ -115,6 +117,7 @@ class GPUViewer {
     uniform float u_azimuth;
     uniform float u_elevation;
     uniform float u_hfov;
+    uniform float u_vfov;
     uniform float u_aspect;
     uniform int u_projection;
 
@@ -251,8 +254,8 @@ class GPUViewer {
 
       vec3 rd;
       if (u_projection == 1) {
-        float yaw = (v_uv.x - 0.5) * 6.28318530718;
-        float pitch = (v_uv.y - 0.5) * 3.14159265359;
+        float yaw = (v_uv.x - 0.5) * u_hfov;
+        float pitch = clamp(u_elevation + (v_uv.y - 0.5) * u_vfov, -1.569, 1.569);
         float a = u_azimuth + yaw;
         rd = normalize(vec3(sin(a) * cos(pitch), cos(a) * cos(pitch), sin(pitch)));
       } else {
@@ -529,7 +532,8 @@ class GPUViewer {
     this.canvas.addEventListener("wheel", (e) => {
       e.preventDefault();
       const zoomFactor = e.deltaY > 0 ? 1.08 : 0.92;
-      this.hfov = Math.max(10.0 * (Math.PI / 180.0), Math.min(115.0 * (Math.PI / 180.0), this.hfov * zoomFactor));
+      const maxHfovRad = (this.projection === 1 ? 360.0 : 115.0) * (Math.PI / 180.0);
+      this.hfov = Math.max(10.0 * (Math.PI / 180.0), Math.min(maxHfovRad, this.hfov * zoomFactor));
       this.requestRender(true);
     }, { passive: false });
 
@@ -581,13 +585,90 @@ class GPUViewer {
     const cam = meta.camera || {};
     this.azimuth = (cam.azimuth_deg || 185.0) * (Math.PI / 180.0);
     this.elevation = (cam.elevation_deg || 0.0) * (Math.PI / 180.0);
-    this.hfov = (cam.hfov_deg || 65.0) * (Math.PI / 180.0);
     this.projection = cam.projection === "equirectangular" ? 1 : 0;
+    const maxHfov = this.projection === 1 ? 360.0 : 115.0;
+    this.hfov = Math.max(10.0, Math.min(maxHfov, cam.hfov_deg || 65.0)) * (Math.PI / 180.0);
+    if (cam.vfov_deg != null && !isNaN(cam.vfov_deg)) {
+      this.eqVfov = Math.max(10.0, Math.min(180.0, Number(cam.vfov_deg))) * (Math.PI / 180.0);
+    }
 
     this.commitTerrainAssets(meta, assets, [0.0, 0.0, cam.altitude_msl_m || 3860.0]);
 
     this.isRunning = true;
     this.requestRender(true);
+  }
+
+  resume() {
+    if (!this.meta) return false;
+    this.isRunning = true;
+    this.isIdle = false;
+    this._lastOverlayKey = "";
+    this.updateHUD();
+    this.requestRender(true);
+    this.notifyMetaBox(true);
+    return true;
+  }
+
+  setSafeFrame(opts = {}) {
+    if (opts.enabled != null) this.safeFrame.enabled = Boolean(opts.enabled);
+    if (opts.width != null && opts.width > 0) this.safeFrame.width = Math.round(Number(opts.width));
+    if (opts.height != null && opts.height > 0) this.safeFrame.height = Math.round(Number(opts.height));
+    if (opts.eqVfovDeg != null && !isNaN(opts.eqVfovDeg)) {
+      this.eqVfov = Math.max(10.0, Math.min(180.0, Number(opts.eqVfovDeg))) * (Math.PI / 180.0);
+    }
+    this._lastOverlayKey = "";
+    if (this.isRunning && this.meta) {
+      this.requestRender(false);
+      this.renderOverlay(true);
+      this.notifyMetaBox(true);
+    }
+  }
+
+  computeOutputFrame(cssW, cssH) {
+    const cw = Math.max(1, cssW);
+    const ch = Math.max(1, cssH);
+    const canvasAspect = cw / ch;
+    const outW = Math.max(1, this.safeFrame.width || 1920);
+    const outH = Math.max(1, this.safeFrame.height || 1080);
+    const outAspect = outW / outH;
+
+    if (this.projection === 1) {
+      const eqHfov = Math.max(10.0 * (Math.PI / 180.0), Math.min(2.0 * Math.PI, this.hfov));
+      const targetVfov = Math.max(10.0 * (Math.PI / 180.0), Math.min(Math.PI, this.eqVfov || (eqHfov / outAspect)));
+      const canvasEqVfov = Math.min(Math.PI, Math.max(targetVfov, eqHfov / canvasAspect));
+      const rectW = cw;
+      const rectH = ch * (targetVfov / canvasEqVfov);
+      return {
+        x: 0,
+        y: (ch - rectH) * 0.5,
+        w: rectW,
+        h: rectH,
+        frameHfovDeg: eqHfov * (180.0 / Math.PI),
+        frameVfovDeg: targetVfov * (180.0 / Math.PI),
+        canvasEqVfovRad: canvasEqVfov,
+      };
+    }
+
+    let rectW, rectH;
+    if (outAspect >= canvasAspect) {
+      rectW = cw;
+      rectH = cw / outAspect;
+    } else {
+      rectH = ch;
+      rectW = ch * outAspect;
+    }
+    const tanHCanvas = Math.tan(this.hfov * 0.5);
+    const tanHFrame = tanHCanvas * (rectW / cw);
+    const tanVFrame = (tanHCanvas / canvasAspect) * (rectH / ch);
+    return {
+      x: (cw - rectW) * 0.5,
+      y: (ch - rectH) * 0.5,
+      w: rectW,
+      h: rectH,
+      frameHfovDeg: 2.0 * Math.atan(tanHFrame) * (180.0 / Math.PI),
+      frameVfovDeg: 2.0 * Math.atan(tanVFrame) * (180.0 / Math.PI),
+      canvasEqVfovRad: Math.PI,
+    };
   }
 
   async fetchTerrainAssets(meta) {
@@ -1098,8 +1179,12 @@ class GPUViewer {
       this.canvas.height = h;
     }
     const aspect = w / Math.max(1, h);
+    const cssW = Math.max(1, this.canvas.clientWidth || w);
+    const cssH = Math.max(1, this.canvas.clientHeight || h);
+    const outFrame = this.computeOutputFrame(cssW, cssH);
+    const eqVfovRad = outFrame.canvasEqVfovRad;
     const pixelScale = this.projection === 1
-      ? Math.PI / Math.max(1, h)
+      ? eqVfovRad / Math.max(1, h)
       : (2.0 * Math.tan(this.hfov * 0.5) / aspect) / Math.max(1, h);
 
     gl.viewport(0, 0, w, h);
@@ -1109,6 +1194,7 @@ class GPUViewer {
     gl.uniform1f(gl.getUniformLocation(this.program, "u_azimuth"), this.azimuth);
     gl.uniform1f(gl.getUniformLocation(this.program, "u_elevation"), this.elevation);
     gl.uniform1f(gl.getUniformLocation(this.program, "u_hfov"), this.hfov);
+    gl.uniform1f(gl.getUniformLocation(this.program, "u_vfov"), eqVfovRad);
     gl.uniform1f(gl.getUniformLocation(this.program, "u_aspect"), aspect);
     gl.uniform1i(gl.getUniformLocation(this.program, "u_projection"), this.projection);
     gl.uniform1f(gl.getUniformLocation(this.program, "u_step_factor"), stepFactor);
@@ -1171,13 +1257,6 @@ class GPUViewer {
     const activeEl = typeof document !== "undefined" ? document.activeElement : null;
     if (activeEl && activeEl.id === "gpuQualitySel") return;
 
-    const p = this.getCurrentViewParams();
-    const azDeg = p ? p.az : ((((this.azimuth * 180.0 / Math.PI) % 360) + 360) % 360);
-    const elDeg = p ? p.el : (this.elevation * 180.0 / Math.PI);
-    const hfovDeg = p ? p.hfov : Math.round(this.hfov * 180.0 / Math.PI);
-    const alt = p ? p.alt : Math.round(this.camPos[2]);
-    const latStr = p ? p.lat.toFixed(5) : "0";
-    const lonStr = p ? p.lon.toFixed(5) : "0";
     const radiusKm = this.getRadiusKm();
     const q = this.qualityMode;
     const farHalfM = this.meta?.bounds ? 0.5 * (this.meta.bounds.x1 - this.meta.bounds.x0) : 75000;
@@ -1192,27 +1271,19 @@ class GPUViewer {
         : "");
 
     const statusLabel = this.isIdle
-      ? `<span style="color:#94a3b8;font-weight:700;" title="畫面靜止中已暫停 GPU 重繪以節省電力與資源，拖曳或飛行時立即恢復">💤 GPU 待命 (省電)</span>`
-      : `<span style="color:#22c55e;font-weight:700;">🚀 GPU 即時 (${this.fps} FPS)</span>`;
+      ? `<span style="color:#94a3b8;font-weight:700;" title="畫面靜止中已暫停 GPU 重繪以節省電力與資源，拖曳或飛行時立即恢復">💤 待命</span>`
+      : `<span style="color:#22c55e;font-weight:700;">🚀 ${this.fps} FPS</span>`;
 
     this.hud.innerHTML = `
       ${statusLabel}
-      <span style="color:#94a3b8;">|</span>
-      <span>方位: <b>${azDeg.toFixed(1)}°</b></span>
-      <span>仰角: <b>${elDeg.toFixed(1)}°</b></span>
-      <span>視角: <b>${hfovDeg}°</b></span>
-      <span>高度: <b>${alt}m</b></span>
       <select id="gpuQualitySel" style="padding:1px 4px;font-size:11px;background:#0f172a;color:#e2e8f0;border:1px solid #475569;border-radius:4px;cursor:pointer;" title="切換 GPU 渲染畫質與動態解析度保護">
         <option value="auto"${q === "auto" ? " selected" : ""}>畫質: 自動</option>
         <option value="high"${q === "high" ? " selected" : ""}>畫質: 高</option>
         <option value="perf"${q === "perf" ? " selected" : ""}>畫質: 效能</option>
       </select>
-      <button id="btnGpuAutoStream" style="padding:2px 6px;font-size:11px;background:${this.autoStreamEnabled ? "#1e3a5f" : "#1e293b"};color:${this.autoStreamEnabled ? "#7dd3fc" : "#94a3b8"};border:1px solid ${this.autoStreamEnabled ? "#38bdf8" : "#475569"};border-radius:4px;cursor:pointer;font-weight:600;" title="飛行途中自動在背景滑動更新腳下高解析航照與 20m 近景 DEM">🛰️ 自動圖磚: ${this.autoStreamEnabled ? "開" : "關"}</button>
-      <a href="https://www.google.com/maps?q=${latStr},${lonStr}" target="_blank" rel="noopener noreferrer" style="color:#38bdf8;text-decoration:none;font-weight:700;padding:2px 6px;background:rgba(15,23,42,0.6);border:1px solid #38bdf8;border-radius:4px;font-size:11px;" title="在新分頁的 Google Maps 中開啟當前經緯度坐標 (${latStr}, ${lonStr})">🗺️ Google 地圖</a>
-      <button id="btnGpuRecenter" ${this.isLoadingTerrain ? "disabled" : ""} style="margin-left:4px;padding:2px 8px;font-size:11px;background:${recenterBg};color:#fff;border:1px solid ${recenterBorder};border-radius:4px;cursor:${this.isLoadingTerrain ? "wait" : "pointer"};font-weight:700;" title="${nearFarEdge ? `已飛行距原點 ${(distFromOrigin / 1000).toFixed(1)} km，建議置中更新完整 ±${radiusKm}km 遠景地形` : `以目前相機飛行位置為新中心，重新下載周圍 ±${radiusKm}km DEM 與高解析貼圖`}">📍 置中更新地形</button>
-      <button id="btnGpuSnapshotRender" style="margin-left:4px;padding:2px 8px;font-size:11px;background:#0284c7;color:#fff;border:1px solid #38bdf8;border-radius:4px;cursor:pointer;font-weight:700;" title="以此 GPU 畫面角度立即開啟新增繪製並渲染">📸 以此視角直接渲染</button>
+      <button id="btnGpuAutoStream" style="padding:2px 6px;font-size:11px;background:${this.autoStreamEnabled ? "#1e3a5f" : "#1e293b"};color:${this.autoStreamEnabled ? "#7dd3fc" : "#94a3b8"};border:1px solid ${this.autoStreamEnabled ? "#38bdf8" : "#475569"};border-radius:4px;cursor:pointer;font-weight:600;" title="飛行途中自動在背景滑動更新前方高解析航照與 20m 近景 DEM">🛰️ 自動圖磚: ${this.autoStreamEnabled ? "開" : "關"}</button>
+      <button id="btnGpuRecenter" ${this.isLoadingTerrain ? "disabled" : ""} style="padding:2px 8px;font-size:11px;background:${recenterBg};color:#fff;border:1px solid ${recenterBorder};border-radius:4px;cursor:${this.isLoadingTerrain ? "wait" : "pointer"};font-weight:700;" title="${nearFarEdge ? `已飛行距原點 ${(distFromOrigin / 1000).toFixed(1)} km，建議置中更新完整 ±${radiusKm}km 遠景地形` : `以目前相機飛行位置為新中心，重新下載周圍 ±${radiusKm}km DEM 與高解析貼圖`}">📍 置中更新</button>
       ${busyBadge}
-      <span style="color:#64748b;font-size:11px;">[拖曳旋轉 / 滾輪縮放 / WASD 飛行]</span>
     `;
 
     const qSel = document.getElementById("gpuQualitySel");
@@ -1242,16 +1313,6 @@ class GPUViewer {
       btnRecenter.onclick = (e) => {
         e.stopPropagation();
         this.recenterAtCurrentPosition();
-      };
-    }
-
-    const btnSnap = document.getElementById("btnGpuSnapshotRender");
-    if (btnSnap) {
-      btnSnap.onclick = (e) => {
-        e.stopPropagation();
-        if (typeof window.renderGpuCurrentView === "function") {
-          window.renderGpuCurrentView();
-        }
       };
     }
   }
@@ -1309,12 +1370,20 @@ class GPUViewer {
 
     const azDeg = (((this.azimuth * 180.0 / Math.PI) % 360) + 360) % 360;
     const elDeg = this.elevation * 180.0 / Math.PI;
-    const hfovDeg = this.hfov * 180.0 / Math.PI;
+    const cssW = Math.max(1, this.canvas.clientWidth || 1920);
+    const cssH = Math.max(1, this.canvas.clientHeight || 1080);
 
-    const aspect = this.canvas.clientWidth / Math.max(1, this.canvas.clientHeight);
-    const tanHalfH = Math.tan(this.hfov * 0.5);
-    const tanHalfV = tanHalfH / aspect;
-    const vfovDeg = 2.0 * Math.atan(tanHalfV) * (180.0 / Math.PI);
+    let hfovDeg, vfovDeg;
+    if (this.safeFrame.enabled || this.projection === 1) {
+      const f = this.computeOutputFrame(cssW, cssH);
+      hfovDeg = f.frameHfovDeg;
+      vfovDeg = f.frameVfovDeg;
+    } else {
+      const aspect = cssW / cssH;
+      const tanHalfH = Math.tan(this.hfov * 0.5);
+      hfovDeg = this.hfov * (180.0 / Math.PI);
+      vfovDeg = 2.0 * Math.atan(tanHalfH / aspect) * (180.0 / Math.PI);
+    }
 
     return {
       lat: Number(curLat.toFixed(5)),
@@ -1323,8 +1392,8 @@ class GPUViewer {
       altMode: "msl",
       az: Number(azDeg.toFixed(1)),
       el: Number(elDeg.toFixed(1)),
-      hfov: Math.round(hfovDeg),
-      vfov: Math.max(5, Math.min(120, Math.round(vfovDeg))),
+      hfov: Number(hfovDeg.toFixed(1)),
+      vfov: Number(Math.max(5, Math.min(180, vfovDeg)).toFixed(1)),
       proj: this.projection === 1 ? "equirectangular" : "pinhole",
       scene_id: this.meta.scene_id || "scene",
       maxDist: Math.round(this.meta.radius_m ?? (this.meta.bounds ? (this.meta.bounds.x1 - this.meta.bounds.x0) * 0.5 : 75000)),
@@ -1403,13 +1472,40 @@ class GPUViewer {
   }
 
   async setCameraView(p) {
-    if (p.az != null && !isNaN(p.az)) this.azimuth = (p.az * Math.PI) / 180.0;
-    if (p.el != null && !isNaN(p.el)) this.elevation = (p.el * Math.PI) / 180.0;
-    if (p.hfov != null && !isNaN(p.hfov)) {
-      this.hfov = Math.max(10.0, Math.min(115.0, p.hfov)) * (Math.PI / 180.0);
-    }
     if (p.proj != null) {
       this.projection = (p.proj === 1 || p.proj === "equirectangular") ? 1 : 0;
+    }
+    if (p.outWidth != null && p.outHeight != null && p.outWidth > 0 && p.outHeight > 0) {
+      this.safeFrame.width = Math.round(Number(p.outWidth));
+      this.safeFrame.height = Math.round(Number(p.outHeight));
+    }
+    if (p.az != null && !isNaN(p.az)) this.azimuth = (Number(p.az) * Math.PI) / 180.0;
+    if (p.el != null && !isNaN(p.el)) this.elevation = (Number(p.el) * Math.PI) / 180.0;
+    if (p.vfov != null && !isNaN(p.vfov)) {
+      this.eqVfov = Math.max(10.0, Math.min(180.0, Number(p.vfov))) * (Math.PI / 180.0);
+    }
+    if (p.hfov != null && !isNaN(p.hfov)) {
+      const reqHfov = Number(p.hfov);
+      if (this.projection === 1) {
+        this.hfov = Math.max(10.0, Math.min(360.0, reqHfov)) * (Math.PI / 180.0);
+      } else {
+        let targetRad = Math.max(10.0, Math.min(115.0, reqHfov)) * (Math.PI / 180.0);
+        // On ultrawide viewports with Safe Frame enabled, expand canvas hfov so Safe Frame matches reqHfov
+        if (this.safeFrame.enabled && this.canvas) {
+          const cw = this.canvas.clientWidth || 0;
+          const ch = this.canvas.clientHeight || 0;
+          if (cw > 0 && ch > 0) {
+            const canvasAspect = cw / ch;
+            const outAspect = (this.safeFrame.width || 1920) / Math.max(1, this.safeFrame.height || 1080);
+            if (outAspect < canvasAspect) {
+              const ratio = outAspect / canvasAspect;
+              const expanded = 2.0 * Math.atan(Math.tan(targetRad * 0.5) / ratio);
+              targetRad = Math.min(125.0 * (Math.PI / 180.0), expanded);
+            }
+          }
+        }
+        this.hfov = targetRad;
+      }
     }
 
     const hasHaze = p.haze != null && p.haze !== "" && !isNaN(Number(p.haze));
@@ -1587,6 +1683,9 @@ class GPUViewer {
     const uX = -sinAz * sinEl, uY = -cosAz * sinEl, uZ = cosEl;
 
     const aspect = cssW / Math.max(1, cssH);
+    const outFrame = this.computeOutputFrame(cssW, cssH);
+    const eqHfov = Math.max(10.0 * (Math.PI / 180.0), Math.min(2.0 * Math.PI, this.hfov));
+    const eqVfov = outFrame.canvasEqVfovRad;
     const tanHalfH = Math.tan(this.hfov * 0.5);
     const tanHalfV = tanHalfH / aspect;
     const roX = this.camPos[0], roY = this.camPos[1], roZ = this.camPos[2];
@@ -1619,8 +1718,9 @@ class GPUViewer {
         const ptAz = Math.atan2(dx, dy);
         const ptEl = Math.asin(Math.max(-1.0, Math.min(1.0, dz)));
         const dAz = ((((ptAz - az + Math.PI) % (2.0 * Math.PI)) + 2.0 * Math.PI) % (2.0 * Math.PI)) - Math.PI;
-        sx = (dAz / (2.0 * Math.PI) + 0.5) * cssW;
-        sy = (0.5 - ptEl / Math.PI) * cssH;
+        if (Math.abs(dAz) > eqHfov * 0.52) continue;
+        sx = (dAz / eqHfov + 0.5) * cssW;
+        sy = (0.5 - (ptEl - el) / eqVfov) * cssH;
       } else {
         const zCam = vx * fX + vy * fY + vz * fZ;
         if (zCam <= 1.0) continue;
@@ -1700,6 +1800,61 @@ class GPUViewer {
     ctx.fillText(text, bx + padX, by + boxH * 0.5 + 0.5);
   }
 
+  drawSafeFrame(ctx, cssW, cssH) {
+    if (!this.safeFrame.enabled) return;
+    const f = this.computeOutputFrame(cssW, cssH);
+    const x = Math.round(f.x) + 0.5;
+    const y = Math.round(f.y) + 0.5;
+    const w = Math.max(1, Math.round(f.w) - 1);
+    const h = Math.max(1, Math.round(f.h) - 1);
+
+    // Subtle matte outside the CPU output crop region
+    ctx.save();
+    ctx.fillStyle = "rgba(2, 6, 23, 0.42)";
+    if (f.y > 1) {
+      ctx.fillRect(0, 0, cssW, f.y);
+      ctx.fillRect(0, f.y + f.h, cssW, Math.max(0, cssH - (f.y + f.h)));
+    }
+    if (f.x > 1) {
+      ctx.fillRect(0, f.y, f.x, f.h);
+      ctx.fillRect(f.x + f.w, f.y, Math.max(0, cssW - (f.x + f.w)), f.h);
+    }
+
+    // Crisp hairline border + bright corner ticks
+    ctx.strokeStyle = "rgba(56, 189, 248, 0.55)";
+    ctx.lineWidth = 1;
+    ctx.setLineDash([5, 4]);
+    ctx.strokeRect(x, y, w, h);
+    ctx.setLineDash([]);
+
+    const tick = Math.min(18, w * 0.08, h * 0.08);
+    ctx.strokeStyle = "rgba(56, 189, 248, 0.95)";
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    // TL
+    ctx.moveTo(x, y + tick); ctx.lineTo(x, y); ctx.lineTo(x + tick, y);
+    // TR
+    ctx.moveTo(x + w - tick, y); ctx.lineTo(x + w, y); ctx.lineTo(x + w, y + tick);
+    // BL
+    ctx.moveTo(x, y + h - tick); ctx.lineTo(x, y + h); ctx.lineTo(x + tick, y + h);
+    // BR
+    ctx.moveTo(x + w - tick, y + h); ctx.lineTo(x + w, y + h); ctx.lineTo(x + w, y + h - tick);
+    ctx.stroke();
+
+    // Subtle resolution & exact FOV label at bottom-right inside the Safe Frame
+    const tag = `CPU 構圖框 ${this.safeFrame.width}×${this.safeFrame.height} · ${f.frameHfovDeg.toFixed(1)}°×${f.frameVfovDeg.toFixed(1)}°`;
+    ctx.font = '600 11px -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans TC", sans-serif';
+    ctx.textBaseline = "middle";
+    const tw = ctx.measureText(tag).width;
+    const bx = Math.max(x + 6, x + w - tw - 16);
+    const by = Math.max(y + 6, y + h - 24);
+    ctx.fillStyle = "rgba(15, 23, 42, 0.72)";
+    ctx.fillRect(bx, by, tw + 12, 18);
+    ctx.fillStyle = "#bae6fd";
+    ctx.fillText(tag, bx + 6, by + 9.5);
+    ctx.restore();
+  }
+
   renderOverlay(force = false) {
     if (!this.overlayCanvas || !this.overlayCtx || !this.meta) return;
     const ctx = this.overlayCtx;
@@ -1719,8 +1874,10 @@ class GPUViewer {
     const key = [
       Math.round(this.camPos[0]), Math.round(this.camPos[1]), Math.round(this.camPos[2]),
       (this.azimuth * 1000) | 0, (this.elevation * 1000) | 0, (this.hfov * 1000) | 0,
-      this.projection, cssW, cssH, this.showPoints ? 1 : 0, gradeMask, this.includeLost ? 1 : 0,
+      (this.eqVfov * 1000) | 0, this.projection, cssW, cssH,
+      this.showPoints ? 1 : 0, gradeMask, this.includeLost ? 1 : 0,
       this._hoveredPeakKey, this.peaks.length,
+      this.safeFrame.enabled ? 1 : 0, this.safeFrame.width, this.safeFrame.height,
     ].join("|");
 
     if (!force && key === this._lastOverlayKey) return;
@@ -1729,6 +1886,8 @@ class GPUViewer {
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, cssW, cssH);
     this._visibleScreenPoints = [];
+
+    this.drawSafeFrame(ctx, cssW, cssH);
 
     if (!this.showPoints || !this.peaks || this.peaks.length === 0 || !this.farHeightData) return;
 
@@ -1742,7 +1901,7 @@ class GPUViewer {
 
     const placedBoxes = [];
     const placedDots = [];
-    const hudRect = { x0: 0, y0: 0, x1: Math.min(cssW * 0.85, 760), y1: 48 };
+    const hudRect = { x0: 0, y0: 0, x1: Math.min(cssW * 0.65, 420), y1: 46 };
     const collides = (x0, y0, x1, y1) => {
       if (x0 < hudRect.x1 && x1 > hudRect.x0 && y0 < hudRect.y1 && y1 > hudRect.y0) return true;
       for (let j = 0; j < placedBoxes.length; j++) {

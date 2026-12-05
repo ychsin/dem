@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import math
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from io import BytesIO
 from pathlib import Path
@@ -58,6 +60,17 @@ class XYZElevationSource(DEMSource):
         self.timeout = timeout
         self.max_workers = max_workers
         self.max_tiles_per_query = max_tiles_per_query
+        self._tls = threading.local()
+
+    def _get_session(self) -> requests.Session:
+        sess = getattr(self._tls, "session", None)
+        if sess is None:
+            sess = requests.Session()
+            adapter = requests.adapters.HTTPAdapter(pool_connections=16, pool_maxsize=16)
+            sess.mount("https://", adapter)
+            sess.mount("http://", adapter)
+            self._tls.session = sess
+        return sess
 
     def is_available(self) -> bool:
         return self.enabled and bool(self.url_template)
@@ -90,20 +103,32 @@ class XYZElevationSource(DEMSource):
                     return self._decode_rgb(np.asarray(img.convert("RGB")))
             except Exception:
                 tp.unlink(missing_ok=True)
-        try:
-            resp = requests.get(self.url_template.format(z=z, x=x, y=y), timeout=self.timeout)
-            if resp.status_code != 200:
+        sess = self._get_session()
+        url = self.url_template.format(z=z, x=x, y=y)
+        for attempt in range(3):
+            try:
+                resp = sess.get(url, timeout=self.timeout)
+                if resp.status_code == 404:
+                    return None
+                if resp.status_code != 200:
+                    if attempt < 2:
+                        time.sleep(0.25 * (attempt + 1))
+                        continue
+                    return None
+                raw = resp.content
+                with Image.open(BytesIO(raw)) as img:
+                    rgb = np.asarray(img.convert("RGB"))
+                tp.parent.mkdir(parents=True, exist_ok=True)
+                tmp = tp.with_suffix(".tmp")
+                tmp.write_bytes(raw)
+                tmp.replace(tp)
+                return self._decode_rgb(rgb)
+            except Exception:
+                if attempt < 2:
+                    time.sleep(0.25 * (attempt + 1))
+                    continue
                 return None
-            raw = resp.content
-            with Image.open(BytesIO(raw)) as img:
-                rgb = np.asarray(img.convert("RGB"))
-            tp.parent.mkdir(parents=True, exist_ok=True)
-            tmp = tp.with_suffix(".tmp")
-            tmp.write_bytes(raw)
-            tmp.replace(tp)
-            return self._decode_rgb(rgb)
-        except Exception:
-            return None
+        return None
 
     def sample_to_grid(
         self,

@@ -426,7 +426,13 @@ function updateSelectionPanel(sel) {
 
 function renderPins() {
   const el = document.getElementById("pinList");
+  const tabPins = document.getElementById("tabPins");
+  if (tabPins) tabPins.textContent = `已釘選 (${pins.length})`;
   el.innerHTML = "";
+  if (pins.length === 0) {
+    el.innerHTML = '<div style="color:#64748b;font-size:11px;padding:6px 0;">尚無釘選地點。</div>';
+    return;
+  }
   pins.forEach((p, idx) => {
     const div = document.createElement("div");
     div.className = "pin-item";
@@ -580,7 +586,8 @@ document.getElementById("btnZoomOut").onclick = () => zoomAt(canvas.width * 0.5,
 document.getElementById("btnZoomAll").onclick = zoomAll;
 document.getElementById("btnFitHeight").onclick = fitHeight;
 window.addEventListener("keydown", (e) => {
-  if (e.target && (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA")) return;
+  if (isGpuMode) return;
+  if (e.target && (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA" || e.target.tagName === "SELECT")) return;
   if (e.key === "+" || e.key === "=") zoomAt(canvas.width * 0.5, canvas.height * 0.5, 1.35);
   else if (e.key === "-") zoomAt(canvas.width * 0.5, canvas.height * 0.5, 1 / 1.35);
   else if (e.key === "0") zoomAll();
@@ -594,38 +601,267 @@ document.getElementById("btnPinCurrent").onclick = () => {
   if (currentSel) { pins.push(currentSel); renderPins(); draw(); }
 };
 
+// Inspect / Pins tab switch
+const tabInspect = document.getElementById("tabInspect");
+const tabPins = document.getElementById("tabPins");
+const paneInspect = document.getElementById("paneInspect");
+const panePins = document.getElementById("panePins");
+function switchInspectTab(tab) {
+  const showPins = tab === "pins";
+  if (tabInspect) tabInspect.classList.toggle("active", !showPins);
+  if (tabPins) tabPins.classList.toggle("active", showPins);
+  if (paneInspect) paneInspect.style.display = showPins ? "none" : "";
+  if (panePins) panePins.style.display = showPins ? "" : "none";
+}
+if (tabInspect) tabInspect.onclick = () => switchInspectTab("inspect");
+if (tabPins) tabPins.onclick = () => switchInspectTab("pins");
+
+const CAMERA_PRESETS = {
+  yushan: { name: "yushan_view", proj: "pinhole", lat: 23.4875, lon: 120.9594, alt: 3860, altMode: "msl", az: 185, el: 0, hfov: 65, vfov: 38, outWidth: 1920, outHeight: 1080, maxDist: 80000, haze: "" },
+  taipei101: { name: "taipei101_pano", proj: "equirectangular", lat: 25.03396, lon: 121.56447, alt: 400, altMode: "msl", az: 200, el: -2, hfov: 360, vfov: 45, outWidth: 3600, outHeight: 450, maxDist: 80000, haze: "" },
+  hehuan: { name: "hehuan_pano", proj: "equirectangular", lat: 24.1425, lon: 121.2715, alt: 3425, altMode: "msl", az: 180, el: -2, hfov: 180, vfov: 45, outWidth: 2400, outHeight: 600, maxDist: 90000, haze: "" },
+  sunmoon: { name: "sunmoon_lake", proj: "pinhole", lat: 23.8685, lon: 120.9278, alt: 920, altMode: "msl", az: 220, el: -6, hfov: 70, vfov: 40, outWidth: 1920, outHeight: 1080, maxDist: 70000, haze: "" },
+  fuji: { name: "mt_fuji_kawaguchiko", proj: "pinhole", lat: 35.5225, lon: 138.7580, alt: 900, altMode: "msl", az: 190, el: 6, hfov: 60, vfov: 36, outWidth: 1920, outHeight: 1080, maxDist: 75000, haze: "" },
+  yarigatake: { name: "yarigatake_alps", proj: "pinhole", lat: 36.2905, lon: 137.6480, alt: 3190, altMode: "msl", az: 0, el: -1, hfov: 65, vfov: 39, outWidth: 1920, outHeight: 1080, maxDist: 75000, haze: "" },
+};
+
+function computeAspectRatioLabel(w, h) {
+  const r = w / Math.max(1, h);
+  if (Math.abs(r - 16 / 9) < 0.03) return "16:9";
+  if (Math.abs(r - 16 / 10) < 0.03) return "16:10";
+  if (Math.abs(r - 4 / 3) < 0.03) return "4:3";
+  if (Math.abs(r - 3 / 2) < 0.03) return "3:2";
+  if (Math.abs(r - 1) < 0.03) return "1:1";
+  return r >= 2.0 ? `${Math.round(r)}:1` : `${w}×${h}`;
+}
+
+function derivePinholeVfov(hfovDeg, outW, outH) {
+  const aspect = Math.max(0.1, outW / Math.max(1, outH));
+  const halfH = Math.max(2, Math.min(86, hfovDeg * 0.5)) * (Math.PI / 180.0);
+  return Number(Math.max(5, Math.min(170, 2.0 * Math.atan(Math.tan(halfH) / aspect) * (180.0 / Math.PI))).toFixed(1));
+}
+
+const cameraStore = (() => {
+  let defaultRangeM = 75000;
+  let sceneOrigin = null;
+  const state = {
+    lat: 23.4875, lon: 120.9594, alt: 3860, altMode: "msl",
+    az: 185.0, el: 0.0, hfov: 65.0, vfov: 39.6, proj: "pinhole",
+    maxDist: 75000, haze: "", outWidth: 1920, outHeight: 1080,
+    showSafeFrame: true, suggestedName: "",
+  };
+  const get = () => ({ ...state });
+  const getSceneOrigin = () => (sceneOrigin ? { ...sceneOrigin } : null);
+  const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+  const num = (v) => (v != null && v !== "" && isFinite(Number(v)) ? Number(v) : null);
+
+  function setDefaultRange(rangeM) {
+    const val = Math.round(Number(rangeM));
+    if (!Number.isFinite(val) || val < 500) return;
+    if (state.maxDist === defaultRangeM) state.maxDist = val;
+    defaultRangeM = val;
+    syncCameraPanelFromStore(true);
+  }
+
+  function setSceneOriginFromInfo(info) {
+    const c = info?.metadata?.camera, r = info?.metadata?.render || {};
+    if (!info || !info.has_scene || !c) { sceneOrigin = null; updateDivergeBanner(); return; }
+    const w = info.width || 1920, h = info.height || 1080;
+    const proj = c.projection === "equirectangular" ? "equirectangular" : "pinhole";
+    const hfov = Number(c.hfov_deg || 65);
+    const vfov = c.vfov_deg != null ? Number(c.vfov_deg) : derivePinholeVfov(hfov, w, h);
+    sceneOrigin = {
+      sceneId: info.active_scene_id || "scene",
+      lat: Number(Number(c.lat).toFixed(5)), lon: Number(Number(c.lon).toFixed(5)),
+      alt: Math.round(Number(c.altitude_msl_m)), altMode: "msl",
+      az: Number((((Number(c.azimuth_deg) % 360) + 360) % 360).toFixed(1)),
+      el: Number(Number(c.elevation_deg).toFixed(1)),
+      hfov: Number(hfov.toFixed(1)), vfov: Number(vfov.toFixed(1)), proj,
+      maxDist: Math.round(Number(r.max_distance_m || defaultRangeM)),
+      haze: num(r.haze_density) != null ? Number(Number(r.haze_density).toFixed(2)) : "",
+      outWidth: w, outHeight: h,
+    };
+    set({ ...sceneOrigin, suggestedName: "" }, { source: "scene" });
+  }
+
+  function isDivergedFromScene() {
+    if (!sceneOrigin) return false;
+    if (Math.abs(state.lat - sceneOrigin.lat) > 0.0005 || Math.abs(state.lon - sceneOrigin.lon) > 0.0005) return true;
+    if (state.altMode !== "msl" || Math.abs(state.alt - sceneOrigin.alt) > 8) return true;
+    const dAz = Math.abs((((state.az - sceneOrigin.az + 540) % 360) - 180));
+    return dAz > 0.8 || Math.abs(state.el - sceneOrigin.el) > 0.8 || Math.abs(state.hfov - sceneOrigin.hfov) > 1.5 || state.proj !== sceneOrigin.proj;
+  }
+
+  function isFarFromSceneOrigin(threshMeters = 3000) {
+    if (!sceneOrigin) return true;
+    const dLat = (state.lat - sceneOrigin.lat) * 111132.95;
+    const dLon = (state.lon - sceneOrigin.lon) * 111412.84 * Math.cos((sceneOrigin.lat * Math.PI) / 180.0);
+    return Math.hypot(dLat, dLon) > threshMeters;
+  }
+
+  function set(patch, opts = {}) {
+    if (!patch || typeof patch !== "object") return;
+    const prev = { ...state };
+    const lat = num(patch.lat), lon = num(patch.lon), alt = num(patch.alt);
+    const az = num(patch.az), el = num(patch.el), hfov = num(patch.hfov), vfov = num(patch.vfov);
+    const ow = num(patch.outWidth), oh = num(patch.outHeight), md = num(patch.maxDist);
+    if (lat != null) state.lat = Number(lat.toFixed(5));
+    if (lon != null) state.lon = Number(lon.toFixed(5));
+    if (alt != null) state.alt = Math.round(alt);
+    if (patch.altMode === "msl" || patch.altMode === "agl") state.altMode = patch.altMode;
+    if (az != null) state.az = Number((((az % 360) + 360) % 360).toFixed(1));
+    if (el != null) state.el = Number(clamp(el, -89.9, 89.9).toFixed(1));
+    if (patch.proj === "pinhole" || patch.proj === "equirectangular") state.proj = patch.proj;
+    if (ow != null && ow >= 64) state.outWidth = Math.min(16384, Math.round(ow));
+    if (oh != null && oh >= 64) state.outHeight = Math.min(8192, Math.round(oh));
+    if (hfov != null) state.hfov = Number(clamp(hfov, 5, state.proj === "equirectangular" ? 360 : 170).toFixed(1));
+    if (vfov != null) state.vfov = Number(clamp(vfov, 5, state.proj === "equirectangular" ? 180 : 170).toFixed(1));
+    else if (state.proj === "pinhole" && (hfov != null || ow != null || oh != null || patch.proj === "pinhole")) {
+      state.vfov = derivePinholeVfov(state.hfov, state.outWidth, state.outHeight);
+    }
+    if (md != null) state.maxDist = Math.round(clamp(md, 1000, 250000));
+    if (patch.haze !== undefined) {
+      const hz = num(patch.haze);
+      state.haze = hz == null ? "" : Number(clamp(hz, 0, 10).toFixed(2));
+    }
+    if (patch.showSafeFrame != null) state.showSafeFrame = Boolean(patch.showSafeFrame);
+    if (patch.suggestedName !== undefined) state.suggestedName = String(patch.suggestedName || "");
+
+    syncCameraPanelFromStore(opts.source === "gpu");
+    updateSafeFrameButton();
+    updateDivergeBanner();
+    if (gpuViewerInstance && opts.source !== "gpu" && (prev.showSafeFrame !== state.showSafeFrame || prev.outWidth !== state.outWidth || prev.outHeight !== state.outHeight || prev.vfov !== state.vfov)) {
+      gpuViewerInstance.setSafeFrame({ enabled: state.showSafeFrame, width: state.outWidth, height: state.outHeight, eqVfovDeg: state.vfov });
+    }
+    window.dispatchEvent(new CustomEvent("camera-store-changed", { detail: { state: get(), source: opts.source || "user" } }));
+  }
+
+  async function restoreFromScene(applyToGpu = true) {
+    if (!sceneOrigin) return;
+    set({ ...sceneOrigin, suggestedName: "" }, { source: "restore" });
+    if (applyToGpu && isGpuMode && gpuViewerInstance) await gpuViewerInstance.setCameraView(get());
+  }
+
+  return { get, set, getSceneOrigin, setDefaultRange, setSceneOriginFromInfo, isDivergedFromScene, isFarFromSceneOrigin, restoreFromScene, PRESETS: CAMERA_PRESETS, derivePinholeVfov, getDefaultRange: () => defaultRangeM };
+})();
+window.cameraStore = cameraStore;
+
+
+function setInputValIfAllowed(id, val, skipFocused) {
+  const el = document.getElementById(id);
+  if (!el || (skipFocused && document.activeElement === el)) return;
+  const s = String(val);
+  if (el.value !== s) el.value = s;
+}
+
+function syncCameraPanelFromStore(skipIfEditing = false) {
+  const grid = document.getElementById("camControlGrid");
+  if (skipIfEditing && grid && grid.contains(document.activeElement)) return;
+  const st = cameraStore.get();
+  setInputValIfAllowed("camLat", st.lat.toFixed(5), skipIfEditing);
+  setInputValIfAllowed("camLon", st.lon.toFixed(5), skipIfEditing);
+  setInputValIfAllowed("camAlt", Math.round(st.alt), skipIfEditing);
+  setInputValIfAllowed("camAltMode", st.altMode, skipIfEditing);
+  setInputValIfAllowed("camAz", st.az.toFixed(1), skipIfEditing);
+  setInputValIfAllowed("camEl", st.el.toFixed(1), skipIfEditing);
+  setInputValIfAllowed("camHfov", st.hfov, skipIfEditing);
+  setInputValIfAllowed("camProj", st.proj, skipIfEditing);
+  setInputValIfAllowed("camMaxDistKm", Math.round(st.maxDist / 1000), skipIfEditing);
+  setInputValIfAllowed("camHaze", st.haze === "" ? "" : st.haze, skipIfEditing);
+  const vHint = document.getElementById("camVfovHint");
+  if (vHint) vHint.textContent = `V ${st.vfov}°`;
+  const mapLink = document.getElementById("camMapsLink");
+  if (mapLink) {
+    mapLink.href = `https://www.google.com/maps?q=${st.lat.toFixed(5)},${st.lon.toFixed(5)}`;
+    mapLink.title = `在 Google 地圖開啟 (${st.lat.toFixed(5)}, ${st.lon.toFixed(5)})`;
+  }
+}
+
+function readCameraPanelIntoStore() {
+  const lat = parseFloat(document.getElementById("camLat")?.value);
+  const lon = parseFloat(document.getElementById("camLon")?.value);
+  const alt = parseFloat(document.getElementById("camAlt")?.value);
+  const altMode = document.getElementById("camAltMode")?.value || "msl";
+  const az = parseFloat(document.getElementById("camAz")?.value);
+  const el = parseFloat(document.getElementById("camEl")?.value);
+  const hfov = parseFloat(document.getElementById("camHfov")?.value);
+  const proj = document.getElementById("camProj")?.value || "pinhole";
+  const maxDistKm = parseFloat(document.getElementById("camMaxDistKm")?.value);
+  const hazeRaw = document.getElementById("camHaze")?.value;
+  const patch = { altMode, proj };
+  if (isFinite(lat)) patch.lat = lat;
+  if (isFinite(lon)) patch.lon = lon;
+  if (isFinite(alt)) patch.alt = alt;
+  if (isFinite(az)) patch.az = az;
+  if (isFinite(el)) patch.el = el;
+  if (isFinite(hfov)) patch.hfov = hfov;
+  if (isFinite(maxDistKm)) patch.maxDist = maxDistKm * 1000;
+  patch.haze = (hazeRaw !== "" && hazeRaw != null && isFinite(parseFloat(hazeRaw))) ? parseFloat(hazeRaw) : "";
+  cameraStore.set(patch, { source: "panel" });
+  return cameraStore.get();
+}
+
+function updateSafeFrameButton() {
+  const btn = document.getElementById("btnGpuSafeFrame");
+  if (!btn) return;
+  const st = cameraStore.get();
+  btn.classList.toggle("active", st.showSafeFrame);
+  btn.textContent = `構圖框 ${computeAspectRatioLabel(st.outWidth, st.outHeight)}`;
+}
+
+function updateDivergeBanner() {
+  const banner = document.getElementById("camDivergeBanner");
+  if (banner) banner.classList.toggle("show", !isGpuMode && cameraStore.isDivergedFromScene());
+}
+
+function flashCameraCard() {
+  const card = document.getElementById("cameraCard");
+  if (!card) return;
+  card.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  card.classList.add("cam-flash");
+  setTimeout(() => card.classList.remove("cam-flash"), 900);
+}
+window.focusCameraPanel = function () {
+  flashCameraCard();
+  document.getElementById("camAz")?.focus();
+};
+
 // --- WebGL 2.0 Real-time GPU Viewer Controller ---
 let gpuViewerInstance = null;
+let gpuLoadedSceneId = null;
 let isGpuMode = false;
-const btnToggleGpu = document.getElementById("btnToggleGpu");
+const btnModeCpu = document.getElementById("btnModeCpu");
+const btnModeGpu = document.getElementById("btnModeGpu");
+const btnCamApply = document.getElementById("btnCamApply");
 const gpuCanvas = document.getElementById("gpuCanvas");
 const gpuOverlayCanvas = document.getElementById("gpuOverlayCanvas");
 const gpuHud = document.getElementById("gpuHud");
 const cpuCanvas = document.getElementById("canvas");
 
+function syncModeButtonsUI() {
+  document.body.classList.toggle("mode-gpu", isGpuMode);
+  if (btnModeCpu) btnModeCpu.classList.toggle("active", !isGpuMode);
+  if (btnModeGpu) btnModeGpu.classList.toggle("active", isGpuMode);
+  if (btnCamApply) btnCamApply.textContent = isGpuMode ? "套用至 GPU 畫面" : "🚀 進入 GPU 預覽";
+  const aglHint = document.getElementById("camAglHint");
+  if (aglHint && !isGpuMode) aglHint.textContent = "";
+  updateDivergeBanner();
+}
+
 function openGpuOverlayUI() {
   isGpuMode = true;
-  if (btnToggleGpu) {
-    btnToggleGpu.textContent = "✕ 退出 GPU 模式";
-    btnToggleGpu.style.background = "#dc2626";
-    btnToggleGpu.style.borderColor = "#ef4444";
-  }
+  syncModeButtonsUI();
   gpuCanvas.style.display = "block";
   if (gpuOverlayCanvas) gpuOverlayCanvas.style.display = "block";
   gpuHud.style.display = "flex";
   cpuCanvas.style.display = "none";
-
   if (!gpuViewerInstance) {
     try {
       gpuViewerInstance = new window.GPUViewer(gpuCanvas, gpuHud, gpuOverlayCanvas);
     } catch (err) {
       alert(`無法啟動 GPU 模式: ${err.message}`);
       isGpuMode = false;
-      if (btnToggleGpu) {
-        btnToggleGpu.textContent = "🚀 GPU 3D 即時模式";
-        btnToggleGpu.style.background = "#0284c7";
-        btnToggleGpu.style.borderColor = "#38bdf8";
-      }
+      syncModeButtonsUI();
       gpuCanvas.style.display = "none";
       if (gpuOverlayCanvas) gpuOverlayCanvas.style.display = "none";
       gpuHud.style.display = "none";
@@ -633,54 +869,117 @@ function openGpuOverlayUI() {
       return false;
     }
   }
+  const st = cameraStore.get();
+  gpuViewerInstance.setSafeFrame({ enabled: st.showSafeFrame, width: st.outWidth, height: st.outHeight, eqVfovDeg: st.vfov });
   syncGpuPointFilters();
   return true;
 }
 
-if (btnToggleGpu && gpuCanvas && gpuHud) {
-  btnToggleGpu.onclick = async () => {
-    if (!isGpuMode) {
-      if (!openGpuOverlayUI()) return;
-      try {
-        if (currentInfo && currentInfo.has_scene) {
-          await gpuViewerInstance.loadScene();
-        } else if (typeof window.getRenderFormParams === "function") {
-          const fp = window.getRenderFormParams();
-          if (fp) {
-            await gpuViewerInstance.setCameraView(fp);
-          } else {
-            await gpuViewerInstance.loadScene();
-          }
-        } else {
-          await gpuViewerInstance.loadScene();
-        }
-      } catch (err) {
-        alert(`載入 GPU 地形資料失敗: ${err.message}`);
+async function setViewMode(mode, forceCameraParams = null) {
+  if (mode === "gpu") {
+    if (!isGpuMode && !openGpuOverlayUI()) return;
+    const targetCam = forceCameraParams || cameraStore.get();
+    try {
+      const sameSceneLoaded = Boolean(gpuViewerInstance.meta && (!currentInfo?.has_scene || gpuLoadedSceneId === currentInfo.active_scene_id));
+      if (sameSceneLoaded) {
+        gpuViewerInstance.resume();
+        const curGpu = gpuViewerInstance.getCurrentViewParams();
+        const needSync = Boolean(forceCameraParams) || !curGpu ||
+          Math.abs(curGpu.lat - targetCam.lat) > 0.0005 || Math.abs(curGpu.lon - targetCam.lon) > 0.0005 ||
+          Math.abs(curGpu.alt - targetCam.alt) > 8 || Math.abs((((curGpu.az - targetCam.az + 540) % 360) - 180)) > 0.8 ||
+          Math.abs(curGpu.el - targetCam.el) > 0.8 || Math.abs(curGpu.hfov - targetCam.hfov) > 1.5 ||
+          curGpu.proj !== targetCam.proj || targetCam.altMode === "agl";
+        if (needSync) await gpuViewerInstance.setCameraView(targetCam);
+      } else if (currentInfo && currentInfo.has_scene && !cameraStore.isFarFromSceneOrigin(3000)) {
+        await gpuViewerInstance.loadScene();
+        gpuLoadedSceneId = currentInfo.active_scene_id;
+        if (forceCameraParams || cameraStore.isDivergedFromScene()) await gpuViewerInstance.setCameraView(targetCam);
+      } else {
+        await gpuViewerInstance.setCameraView(targetCam);
+        gpuLoadedSceneId = currentInfo?.active_scene_id || null;
       }
-    } else {
-      isGpuMode = false;
-      btnToggleGpu.textContent = "🚀 GPU 3D 即時模式";
-      btnToggleGpu.style.background = "#0284c7";
-      btnToggleGpu.style.borderColor = "#38bdf8";
-      if (gpuViewerInstance) {
-        gpuViewerInstance.stop();
-        const azDeg = (((gpuViewerInstance.azimuth * 180.0 / Math.PI) % 360) + 360) % 360;
-        const elDeg = gpuViewerInstance.elevation * 180.0 / Math.PI;
-        const hfovDeg = gpuViewerInstance.hfov * 180.0 / Math.PI;
-        const rfAz = document.getElementById("rfAz");
-        const rfEl = document.getElementById("rfEl");
-        const rfHfov = document.getElementById("rfHfov");
-        if (rfAz) rfAz.value = azDeg.toFixed(1);
-        if (rfEl) rfEl.value = elDeg.toFixed(1);
-        if (rfHfov) rfHfov.value = Math.round(hfovDeg);
-      }
-      gpuCanvas.style.display = "none";
-      if (gpuOverlayCanvas) gpuOverlayCanvas.style.display = "none";
-      gpuHud.style.display = "none";
-      cpuCanvas.style.display = "block";
-      renderCpuMetaBox();
-      draw();
+    } catch (err) {
+      alert(`載入 GPU 地形資料失敗: ${err.message}`);
     }
+    return;
+  }
+  if (isGpuMode) {
+    if (gpuViewerInstance) {
+      const p = gpuViewerInstance.getCurrentViewParams();
+      if (p) cameraStore.set(p, { source: "gpu-exit" });
+      gpuViewerInstance.stop();
+    }
+    isGpuMode = false;
+    syncModeButtonsUI();
+    gpuCanvas.style.display = "none";
+    if (gpuOverlayCanvas) gpuOverlayCanvas.style.display = "none";
+    gpuHud.style.display = "none";
+    cpuCanvas.style.display = "block";
+    renderCpuMetaBox();
+    resizeCanvas();
+    draw();
+  }
+}
+
+if (btnModeCpu) btnModeCpu.onclick = () => setViewMode("cpu");
+if (btnModeGpu) btnModeGpu.onclick = () => setViewMode("gpu");
+const btnGpuSafeFrame = document.getElementById("btnGpuSafeFrame");
+if (btnGpuSafeFrame) btnGpuSafeFrame.onclick = () => cameraStore.set({ showSafeFrame: !cameraStore.get().showSafeFrame }, { source: "toolbar" });
+const btnGpuResetOrigin = document.getElementById("btnGpuResetOrigin");
+if (btnGpuResetOrigin) btnGpuResetOrigin.onclick = () => cameraStore.restoreFromScene(true);
+const btnRestoreSceneCam = document.getElementById("btnRestoreSceneCam");
+if (btnRestoreSceneCam) btnRestoreSceneCam.onclick = () => cameraStore.restoreFromScene(true);
+
+if (btnCamApply) {
+  btnCamApply.onclick = async () => { await setViewMode("gpu", readCameraPanelIntoStore()); };
+}
+const btnCamRender = document.getElementById("btnCamRender");
+if (btnCamRender) {
+  btnCamRender.onclick = () => {
+    readCameraPanelIntoStore();
+    if (typeof window.openRenderModal === "function") window.openRenderModal();
+  };
+}
+window.syncCameraFromPanel = readCameraPanelIntoStore;
+
+const camControlGrid = document.getElementById("camControlGrid");
+if (camControlGrid) {
+  camControlGrid.addEventListener("keydown", async (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      const params = readCameraPanelIntoStore();
+      if (isGpuMode) await setViewMode("gpu", params);
+    }
+  });
+  camControlGrid.addEventListener("change", async (e) => {
+    const params = readCameraPanelIntoStore();
+    if (isGpuMode && (e.target.id === "camProj" || e.target.id === "camHaze")) {
+      await setViewMode("gpu", params);
+    }
+  });
+}
+const camPresetSelect = document.getElementById("camPresetSelect");
+if (camPresetSelect) {
+  camPresetSelect.onchange = async (e) => {
+    const p = CAMERA_PRESETS[e.target.value];
+    e.target.value = "";
+    if (!p) return;
+    cameraStore.set({ ...p, suggestedName: p.name }, { source: "preset" });
+    if (isGpuMode) await setViewMode("gpu", cameraStore.get());
+  };
+}
+const btnFlyToSelected = document.getElementById("btnFlyToSelected");
+if (btnFlyToSelected) {
+  btnFlyToSelected.onclick = async () => {
+    if (!currentSel) { alert("請先在畫面上移動滑鼠或輕點選取一個地面位置或三角點"); return; }
+    const baseName = currentSel.point ? currentSel.point.name.replace(/[^\w\u4e00-\u9fff-]/g, "").slice(0, 16) : "point_view";
+    cameraStore.set({
+      lat: currentSel.lat, lon: currentSel.lon, alt: 15, altMode: "agl",
+      az: Math.round((currentSel.az + 180) % 360), el: -2,
+      suggestedName: `${baseName || "view"}_${Math.round(currentSel.elev)}m`,
+    }, { source: "selected-point" });
+    flashCameraCard();
+    if (isGpuMode) await setViewMode("gpu", cameraStore.get());
   };
 }
 
@@ -688,69 +987,58 @@ function renderCpuMetaBox() {
   const box = document.getElementById("metaBox");
   if (!box) return;
   if (!currentInfo || !currentInfo.has_scene || !currentInfo.width || !currentInfo.height) {
-    box.innerHTML = '<div style="color:#94a3b8;">目前尚無繪製成果，請點擊上方「＋ 新增繪製」。</div>';
+    box.innerHTML = '<div style="color:#94a3b8;">目前尚無繪製成果，請點擊上方「📸 高畫質繪製」或切換至「🚀 3D 飛行 (GPU)」。</div>';
     return;
   }
-  const c = currentInfo.metadata?.camera || {}, r = currentInfo.metadata?.render || {};
+  const r = currentInfo.metadata?.render || {};
   const modeLabel = r.color_mode === "orthophoto" ? "內政部正射影像 (空照貼圖)" : r.color_mode === "earth" ? "經典大地色" : "海拔漸層配色";
   const rows = [
     ["場景名稱", currentInfo.active_scene_id || "-"],
-    ["解析度", `${imgW} × ${imgH}`], ["投影模式", c.projection],
+    ["影像解析度", `${imgW} × ${imgH}`],
     ["著色模式", modeLabel],
-    ["觀察點", `${Number(c.lat).toFixed(5)}, ${Number(c.lon).toFixed(5)}`],
-    ["海拔 (MSL)", `${Number(c.altitude_msl_m).toFixed(1)} m`],
-    ["方位 / 仰角", `${c.azimuth_deg}° / ${c.elevation_deg}°`],
-    ["視野 (H×V)", `${c.hfov_deg}° × ${c.vfov_deg}°`],
     ["可見三角點", `${allVisiblePoints.length} 處`],
     ["DEM 來源", (r.sources_used || []).join(", ") || "-"],
   ];
   box.innerHTML = rows.map(([k, v]) => `<div class="meta-row"><span>${k}</span><span>${v}</span></div>`).join("");
 }
 
-window.updateGpuMetaBox = function(st) {
+window.updateGpuMetaBox = function (st) {
   if (!isGpuMode || !st) return;
+  cameraStore.set({
+    lat: st.lat, lon: st.lon, alt: st.alt, altMode: "msl",
+    az: st.az, el: st.el, hfov: st.hfov, vfov: st.vfov,
+    proj: st.proj || "pinhole", maxDist: st.maxDist,
+    haze: st.haze != null && Number.isFinite(st.haze) ? st.haze : "",
+  }, { source: "gpu" });
+
+  const aglHint = document.getElementById("camAglHint");
+  if (aglHint) {
+    aglHint.textContent = Number.isFinite(st.agl) ? `離地 ${st.agl >= 0 ? "+" : ""}${Math.round(st.agl)} m` : "";
+  }
+
   const box = document.getElementById("metaBox");
   if (!box) return;
   const r = currentInfo?.metadata?.render || {};
   const statusBadge = st.isIdle
-    ? '<span style="color:#94a3b8;">💤 GPU 3D 待命 (省電)</span>'
-    : `<span style="color:#22c55e;">🚀 GPU 3D 即時 (${st.fps} FPS)</span>`;
-  const altStr = Number.isFinite(st.agl)
-    ? `${st.alt} m (離地 ${st.agl >= 0 ? "+" : ""}${Math.round(st.agl)} m)`
-    : `${st.alt} m`;
-  const hazeStr = st.haze != null && Number.isFinite(st.haze)
-    ? (st.haze <= 0.001 ? "關閉 (0.00)" : `${Number(st.haze).toFixed(2)}`)
-    : "預設";
+    ? '<span style="color:#94a3b8;">💤 待命 (省電)</span>'
+    : `<span style="color:#22c55e;">🚀 即時 (${st.fps} FPS)</span>`;
   const rows = [
-    ["檢視模式", statusBadge],
-    ["場景名稱", st.scene_id || currentInfo?.active_scene_id || "-"],
+    ["檢視狀態", statusBadge],
+    ["場景基底", st.scene_id || currentInfo?.active_scene_id || "獨立飛行"],
     ["渲染解析度", `${st.renderW} × ${st.renderH} (${st.qualityLabel})`],
-    ["投影模式", st.proj || "pinhole"],
-    ["觀察點", `${st.lat.toFixed(5)}, ${st.lon.toFixed(5)}`],
-    ["海拔 (MSL)", altStr],
-    ["方位 / 仰角", `${st.az.toFixed(1)}° / ${st.el.toFixed(1)}°`],
-    ["視野 (H×V)", `${st.hfov}° × ${st.vfov}°`],
-    ["大氣霧濃度", hazeStr],
     ["地形範圍", `±${st.radiusKm} km (距中心 ${st.offsetKm.toFixed(1)} km)`],
     ["可見三角點", `${st.visiblePeaks} / ${st.totalPeaks} 處`],
-    ["DEM 來源", (r.sources_used || []).join(", ") || "-"],
+    ["DEM 來源", (r.sources_used || []).join(", ") || "內政部 20M / AWS"],
   ];
   box.innerHTML = rows.map(([k, v]) => `<div class="meta-row"><span>${k}</span><span>${v}</span></div>`).join("");
 };
-window.getGpuViewParams = function() {
-  if (gpuViewerInstance) {
-    return gpuViewerInstance.getCurrentViewParams();
-  }
-  return null;
+window.getGpuViewParams = function () {
+  if (gpuViewerInstance) return gpuViewerInstance.getCurrentViewParams();
+  return cameraStore.get();
 };
-
-window.applyCameraParamsToGpu = async function(p) {
-  if (!isGpuMode) {
-    if (!openGpuOverlayUI()) return;
-  }
-  if (gpuViewerInstance) {
-    await gpuViewerInstance.setCameraView(p);
-  }
+window.applyCameraParamsToGpu = async function (p) {
+  if (p) cameraStore.set(p, { source: "external" });
+  await setViewMode("gpu", cameraStore.get());
 };
 
 const btnTogglePanel = document.getElementById("btnTogglePanel");
@@ -792,11 +1080,13 @@ async function reloadActiveScene() {
 
   const info = await fetch("/api/info").then((r) => r.json());
   currentInfo = info;
+  if (info.default_range_m != null) cameraStore.setDefaultRange(info.default_range_m);
+  cameraStore.setSceneOriginFromInfo(info);
   window.dispatchEvent(new CustomEvent("dem-scene-loaded", { detail: info }));
 
   if (!info.has_scene || !info.width || !info.height) {
     imgW = 0; imgH = 0; allVisiblePoints = []; applyPointFilters();
-    document.getElementById("metaBox").innerHTML = '<div style="color:#94a3b8;">目前尚無繪製成果，請點擊上方「＋ 新增繪製」。</div>';
+    renderCpuMetaBox();
     loadingTag.style.display = "none";
     resizeCanvas();
     return;
@@ -842,13 +1132,24 @@ async function reloadActiveScene() {
   }
 
   if (isGpuMode && gpuViewerInstance) {
-    gpuViewerInstance.loadScene().catch((err) => console.error(err));
+    gpuLoadedSceneId = null;
+    gpuViewerInstance.loadScene().then(() => {
+      gpuLoadedSceneId = info.active_scene_id;
+    }).catch((err) => console.error(err));
+  } else {
+    gpuLoadedSceneId = null;
   }
 }
+
+syncModeButtonsUI();
+syncCameraPanelFromStore(false);
+updateSafeFrameButton();
 
 window.demViewer = {
   reloadActiveScene,
   getCurrentInfo: () => currentInfo,
   getCurrentSelection: () => currentSel,
+  setViewMode,
+  isGpuMode: () => isGpuMode,
 };
 reloadActiveScene();

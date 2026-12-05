@@ -13,22 +13,40 @@
     overscroll-behavior: none;
   }
   header {
-    background: #1e293b; border-bottom: 1px solid #334155; padding: 8px 12px;
+    background: #1e293b; border-bottom: 1px solid #334155; padding: 7px 12px;
     display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
   }
-  header h1 { font-size: 15px; font-weight: 600; color: #38bdf8; white-space: nowrap; }
+  header h1 { font-size: 14px; font-weight: 600; color: #38bdf8; white-space: nowrap; }
   .toolbar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 12px; }
+  .tool-group { display: inline-flex; align-items: center; gap: 5px; }
+  .tool-sep { width: 1px; height: 18px; background: #334155; margin: 0 2px; }
+  .mode-switch {
+    display: inline-flex; background: #0f172a; border: 1px solid #475569;
+    border-radius: 6px; padding: 2px; gap: 2px;
+  }
+  .mode-btn {
+    background: transparent; border: none; color: #94a3b8; border-radius: 4px;
+    padding: 4px 10px; font-size: 12px; font-weight: 600; cursor: pointer;
+  }
+  .mode-btn:hover { color: #e2e8f0; background: rgba(51, 65, 85, 0.5); }
+  .mode-btn.active { background: #0284c7; color: #f8fafc; }
+  body.mode-gpu .cpu-only { display: none !important; }
+  body:not(.mode-gpu) .gpu-only { display: none !important; }
   button {
     background: #334155; color: #e2e8f0; border: 1px solid #475569; border-radius: 5px;
     padding: 5px 10px; font-size: 12px; cursor: pointer; white-space: nowrap;
     touch-action: manipulation;
   }
   button:hover { background: #475569; }
-  button.active { background: #0284c7; border-color: #38bdf8; }
+  button:disabled { opacity: 0.55; cursor: not-allowed; }
+  button.active { background: #0284c7; border-color: #38bdf8; color: #f8fafc; }
   button.primary { background: #059669; border-color: #10b981; color: #ecfdf5; font-weight: 600; }
   button.primary:hover { background: #10b981; }
+  button.accent { background: #0284c7; border-color: #38bdf8; color: #f0f9ff; font-weight: 600; }
+  button.accent:hover { background: #0369a1; }
   button.danger { background: #991b1b; border-color: #dc2626; color: #fee2e2; }
   button.danger:hover { background: #b91c1c; }
+  button.sm { padding: 3px 8px; font-size: 11px; }
   select.scene-select {
     background: #0f172a; color: #f8fafc; border: 1px solid #475569; border-radius: 5px;
     padding: 5px 8px; font-size: 12px; max-width: 190px;
@@ -67,13 +85,19 @@
     color: #cbd5e1; max-height: 160px; overflow-y: auto; white-space: pre-wrap;
   }
   .render-banner {
-    position: absolute; top: 12px; left: 12px; background: rgba(5, 150, 105, 0.92);
+    position: absolute; top: 12px; right: 12px; background: rgba(5, 150, 105, 0.92);
     color: #ecfdf5; padding: 5px 10px; border-radius: 6px; font-size: 12px; cursor: pointer;
-    display: none; z-index: 10;
+    display: none; z-index: 12;
+  }
+  .gpu-hint-bar {
+    position: absolute; bottom: 10px; left: 10px; z-index: 8; pointer-events: none;
+    background: rgba(15, 23, 42, 0.65); border: 1px solid rgba(51, 65, 85, 0.6);
+    border-radius: 5px; padding: 3px 9px; font-size: 11px; color: #94a3b8;
+    backdrop-filter: blur(3px);
   }
   .mobile-only { display: none; }
   .snap-ctrl { display: inline-flex; align-items: center; gap: 5px; color: #cbd5e1; white-space: nowrap; }
-  .snap-ctrl input { width: 76px; accent-color: #f59e0b; }
+  .snap-ctrl input { width: 70px; accent-color: #f59e0b; }
   .filter-bar {
     background: #162032; border-bottom: 1px solid #334155; padding: 5px 12px;
     display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12px;
@@ -91,16 +115,59 @@
   }
   canvas { display: block; width: 100%; height: 100%; touch-action: none; }
   aside {
-    width: 340px; background: #1e293b; border-left: 1px solid #334155;
-    display: flex; flex-direction: column; overflow-y: auto; padding: 12px; gap: 10px; font-size: 12px;
+    width: 350px; background: #1e293b; border-left: 1px solid #334155;
+    display: flex; flex-direction: column; overflow-y: auto; padding: 10px; gap: 10px; font-size: 12px;
   }
-  .card { background: #0f172a; border: 1px solid #334155; border-radius: 6px; padding: 10px; }
+  .card { background: #0f172a; border: 1px solid #334155; border-radius: 7px; padding: 10px; }
   .card.selected-stone { border-color: #f59e0b; box-shadow: 0 0 0 1px rgba(245, 158, 11, 0.35); }
   .card.selected-water { border-color: #38bdf8; box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.35); }
   .card.selected-ground { border-color: #22d3ee; }
+  .card.cam-flash { border-color: #38bdf8; box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.4); }
   .card h2 {
-    font-size: 12px; color: #38bdf8; margin-bottom: 7px; letter-spacing: 0.4px;
-    display: flex; align-items: center; justify-content: space-between;
+    font-size: 12px; color: #38bdf8; margin-bottom: 8px; letter-spacing: 0.3px;
+    display: flex; align-items: center; justify-content: space-between; gap: 6px;
+  }
+  .cam-grid {
+    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 8px;
+    font-variant-numeric: tabular-nums;
+  }
+  .cam-field { display: flex; flex-direction: column; gap: 2px; }
+  .cam-field span.lbl { font-size: 11px; color: #94a3b8; display: flex; justify-content: space-between; }
+  .cam-field input, .cam-field select {
+    width: 100%; background: #1e293b; color: #f8fafc; border: 1px solid #334155;
+    border-radius: 4px; padding: 4px 6px; font-size: 12px; font-variant-numeric: tabular-nums;
+  }
+  .cam-field input:focus, .cam-field select:focus { outline: none; border-color: #38bdf8; background: #0b1324; }
+  .cam-inline { display: flex; gap: 4px; }
+  .cam-inline input { flex: 1; min-width: 0; }
+  .cam-inline select { width: 64px; flex: none; padding: 4px 3px; }
+  .cam-diverge {
+    background: rgba(217, 119, 6, 0.16); border: 1px solid rgba(245, 158, 11, 0.45);
+    border-radius: 5px; padding: 6px 8px; margin-bottom: 8px;
+    display: none; align-items: center; justify-content: space-between; gap: 6px;
+    font-size: 11px; color: #fde68a;
+  }
+  .cam-diverge.show { display: flex; }
+  .cam-actions { display: flex; gap: 6px; margin-top: 8px; flex-wrap: wrap; }
+  .cam-actions button { flex: 1; min-width: 110px; }
+  details.sys-details { margin-top: 8px; border-top: 1px solid #1e293b; padding-top: 6px; }
+  details.sys-details summary {
+    cursor: pointer; color: #94a3b8; font-size: 11px; user-select: none;
+    list-style: none; display: flex; align-items: center; justify-content: space-between;
+  }
+  details.sys-details summary::after { content: "▸"; color: #64748b; }
+  details.sys-details[open] summary::after { content: "▾"; }
+  details.sys-details #metaBox { margin-top: 6px; }
+  .tab-bar { display: inline-flex; gap: 4px; }
+  .tab-btn {
+    background: transparent; border: 1px solid #334155; color: #94a3b8;
+    border-radius: 4px; padding: 2px 8px; font-size: 11px; cursor: pointer;
+  }
+  .tab-btn.active { background: #1e3a5f; border-color: #38bdf8; color: #e0f2fe; font-weight: 600; }
+  .cam-summary-box {
+    background: #0f172a; border: 1px solid #334155; border-radius: 6px; padding: 8px 10px;
+    display: flex; align-items: flex-start; justify-content: space-between; gap: 10px;
+    font-size: 12px; line-height: 1.5; font-variant-numeric: tabular-nums;
   }
   .badge { display: inline-block; padding: 1px 7px; border-radius: 999px; font-size: 11px; font-weight: 600; }
   .badge.stone { background: #b45309; color: #fef3c7; }
@@ -167,23 +234,32 @@
   <h1>DEM Terrain Ray Tracer Viewer</h1>
   <div class="toolbar">
     <select id="sceneSelect" class="scene-select" title="快速切換已繪製地景"></select>
-    <button id="btnToggleGpu" class="primary" style="background:#0284c7;border-color:#38bdf8;font-weight:700;" title="啟用 WebGL 2.0 GPU 60 FPS 即時全景飛行與旋轉">🚀 GPU 3D 即時模式</button>
     <button id="btnScenes" title="檢視或管理所有已繪製成果">管理清單</button>
-    <button id="btnNewRender" class="primary" title="設定參數並繪製新地景">＋ 新增繪製</button>
-    <button id="btnZoomIn" title="放大 (快捷鍵 +)">Zoom In (+)</button>
-    <button id="btnZoomOut" title="縮小 (快捷鍵 -)">Zoom Out (-)</button>
-    <button id="btnZoomAll" title="檢視全圖 (快捷鍵 0)">Zoom All (0)</button>
-    <button id="btnFitHeight" title="符合視窗高度 (快捷鍵 H)">Fit Height (H)</button>
-    <span id="zoomLabel" style="color:#94a3b8;min-width:42px;text-align:center;">100%</span>
-    <button id="btnTogglePanel" class="mobile-only active">資訊欄 ▼</button>
+    <div class="tool-sep"></div>
+    <div class="mode-switch" role="group" aria-label="檢視模式切換">
+      <button id="btnModeCpu" class="mode-btn active" title="檢視已算圖的高畫質靜態影像與像素查詢">🖼️ 靜態檢視 (CPU)</button>
+      <button id="btnModeGpu" class="mode-btn" title="啟用 WebGL 2.0 GPU 即時 3D 飛行與取景">🚀 3D 飛行 (GPU)</button>
+    </div>
+    <div class="tool-sep"></div>
+    <div class="tool-group cpu-only">
+      <button id="btnZoomIn" title="放大 (快捷鍵 +)">＋</button>
+      <button id="btnZoomOut" title="縮小 (快捷鍵 -)">－</button>
+      <button id="btnZoomAll" title="檢視全圖 (快捷鍵 0)">全圖</button>
+      <button id="btnFitHeight" title="符合視窗高度 (快捷鍵 H)">符高</button>
+      <span id="zoomLabel" style="color:#94a3b8;min-width:38px;text-align:center;">100%</span>
+      <button id="btnCrosshair" class="active">十字線</button>
+      <label class="snap-ctrl" title="距離三角點小於此螢幕像素範圍時優先選取三角點">
+        吸附:<input id="snapSlider" type="range" min="8" max="64" value="24" step="2"><span id="snapVal">24px</span>
+      </label>
+    </div>
+    <div class="tool-group gpu-only">
+      <button id="btnGpuSafeFrame" class="active" title="在 GPU 畫面中疊加 CPU 輸出比例構圖框，確保算圖構圖零落差">構圖框 16:9</button>
+      <button id="btnGpuResetOrigin" title="將相機回復為目前靜態圖的原始位置與視角">↺ 原視角</button>
+    </div>
+    <div class="tool-sep"></div>
     <button id="btnPoints" class="active">三角點標記 (0)</button>
-    <button id="btnCrosshair" class="active">十字準線</button>
-    <label class="snap-ctrl" title="距離三角點小於此螢幕像素範圍時優先選取三角點">
-      點位吸附:
-      <input id="snapSlider" type="range" min="8" max="64" value="24" step="2">
-      <span id="snapVal">24px</span>
-    </label>
-    <button id="btnClearPins">清除釘選</button>
+    <button id="btnNewRender" class="primary" title="設定輸出規格並以此相機視角進行高畫質 CPU 算圖">📸 高畫質繪製</button>
+    <button id="btnTogglePanel" class="mobile-only active">資訊欄 ▼</button>
   </div>
 </header>
 <div class="filter-bar" id="filterBar">
@@ -201,48 +277,139 @@
     <canvas id="canvas"></canvas>
     <canvas id="gpuCanvas" style="display:none;position:absolute;inset:0;width:100%;height:100%;z-index:2;cursor:grab;"></canvas>
     <canvas id="gpuOverlayCanvas" style="display:none;position:absolute;inset:0;width:100%;height:100%;z-index:3;pointer-events:none;"></canvas>
-    <div id="gpuHud" style="display:none;position:absolute;top:10px;left:10px;background:rgba(15,23,42,0.88);border:1px solid #334155;border-radius:6px;padding:6px 12px;font-size:12px;color:#e2e8f0;z-index:10;gap:8px;align-items:center;backdrop-filter:blur(4px);"></div>
+    <div id="gpuHud" style="display:none;position:absolute;top:10px;left:10px;background:rgba(15,23,42,0.86);border:1px solid #334155;border-radius:6px;padding:5px 10px;font-size:12px;color:#e2e8f0;z-index:10;gap:7px;align-items:center;flex-wrap:wrap;backdrop-filter:blur(4px);"></div>
+    <div id="gpuHintBar" class="gpu-hint-bar gpu-only">拖曳旋轉 · 滾輪縮放 · WASD 移動 · E/Q 升降 · Shift 加速</div>
     <div class="render-banner" id="renderBanner">渲染中... 點擊檢視進度</div>
     <div class="status-loading" id="loadingTag">載入像素高程與三角點資料中...</div>
   </div>
   <aside>
+    <div class="card" id="cameraCard">
+      <h2>
+        <span>相機與視角</span>
+        <span style="display:inline-flex;align-items:center;gap:5px;">
+          <select id="camPresetSelect" class="scene-select" style="padding:2px 5px;font-size:11px;max-width:128px;" title="快速套用景點相機位置">
+            <option value="">景點範本...</option>
+            <optgroup label="台灣景點">
+              <option value="yushan">玉山北峰望主峰</option>
+              <option value="taipei101">台北101 360°</option>
+              <option value="hehuan">合歡山 180°</option>
+              <option value="sunmoon">日月潭俯瞰</option>
+            </optgroup>
+            <optgroup label="日本景點">
+              <option value="fuji">河口湖望富士山</option>
+              <option value="yarigatake">北阿爾卑斯槍岳</option>
+            </optgroup>
+          </select>
+          <a id="camMapsLink" href="https://www.google.com/maps?q=23.4875,120.9594" target="_blank" rel="noopener noreferrer" style="color:#38bdf8;text-decoration:none;font-size:12px;" title="在 Google 地圖開啟目前相機位置">🗺️</a>
+        </span>
+      </h2>
+      <div class="cam-diverge" id="camDivergeBanner">
+        <span>相機已移離目前靜態圖</span>
+        <button type="button" id="btnRestoreSceneCam" class="sm">↺ 復原</button>
+      </div>
+      <div class="cam-grid" id="camControlGrid">
+        <label class="cam-field">
+          <span class="lbl">緯度 (Lat)</span>
+          <input id="camLat" type="number" step="any" value="23.4875">
+        </label>
+        <label class="cam-field">
+          <span class="lbl">經度 (Lon)</span>
+          <input id="camLon" type="number" step="any" value="120.9594">
+        </label>
+        <label class="cam-field" style="grid-column:span 2;">
+          <span class="lbl">
+            <span>觀察高度 (m)</span>
+            <span id="camAglHint" style="color:#7dd3fc;"></span>
+          </span>
+          <div class="cam-inline">
+            <input id="camAlt" type="number" step="any" value="3860">
+            <select id="camAltMode" title="高度基準：MSL海拔 / AGL離地">
+              <option value="msl">MSL</option>
+              <option value="agl">AGL</option>
+            </select>
+          </div>
+        </label>
+        <label class="cam-field">
+          <span class="lbl">方位角 (°)</span>
+          <input id="camAz" type="number" step="0.1" min="0" max="360" value="185">
+        </label>
+        <label class="cam-field">
+          <span class="lbl">仰角 (°)</span>
+          <input id="camEl" type="number" step="0.1" min="-90" max="90" value="0">
+        </label>
+        <label class="cam-field">
+          <span class="lbl">
+            <span>水平視角 HFOV (°)</span>
+            <span id="camVfovHint" style="color:#64748b;"></span>
+          </span>
+          <input id="camHfov" type="number" step="1" min="5" max="360" value="65">
+        </label>
+        <label class="cam-field">
+          <span class="lbl">投影模式</span>
+          <select id="camProj">
+            <option value="pinhole">透視 (pinhole)</option>
+            <option value="equirectangular">全景 (equirect)</option>
+          </select>
+        </label>
+        <label class="cam-field">
+          <span class="lbl">最大視距 (km)</span>
+          <input id="camMaxDistKm" type="number" step="1" min="1" max="250" value="75">
+        </label>
+        <label class="cam-field">
+          <span class="lbl">大氣霧濃度</span>
+          <input id="camHaze" type="number" step="0.05" min="0" max="10" placeholder="預設">
+        </label>
+      </div>
+      <div class="cam-actions">
+        <button type="button" id="btnCamApply" class="accent" title="立即將以上相機參數套用至 GPU 3D 即時畫面">🚀 套用 / 進入 GPU</button>
+        <button type="button" id="btnCamRender" class="primary" title="以此相機視角開啟高畫質 CPU 繪製設定">📸 以此視角繪製</button>
+      </div>
+      <details class="sys-details" id="sysDetails">
+        <summary>場景與系統詳情</summary>
+        <div id="metaBox">載入中...</div>
+      </details>
+    </div>
     <div class="card" id="selCard">
       <h2>
-        <span>目前選取地面位置</span>
+        <div class="tab-bar">
+          <button type="button" id="tabInspect" class="tab-btn active">地面查詢</button>
+          <button type="button" id="tabPins" class="tab-btn">已釘選 (0)</button>
+        </div>
         <span id="selBadge" class="badge idle">移動滑鼠</span>
       </h2>
-      <div class="stone-banner" id="stoneBanner" style="display:none;">
-        <div class="stone-title" id="stName">-</div>
-        <div class="stone-sub" id="stMeta">-</div>
+      <div id="paneInspect">
+        <div class="stone-banner" id="stoneBanner" style="display:none;">
+          <div class="stone-title" id="stName">-</div>
+          <div class="stone-sub" id="stMeta">-</div>
+        </div>
+        <div class="water-banner" id="waterBanner" style="display:none;">
+          <div class="water-title" id="wtName">-</div>
+          <div class="water-sub" id="wtMeta">-</div>
+        </div>
+        <div class="info-grid">
+          <span class="k">緯度 (Lat)</span><span class="v" id="sLat">-</span>
+          <span class="k">經度 (Lon)</span><span class="v" id="sLon">-</span>
+          <span class="k">海拔 (Elev)</span><span class="v" id="sElev">-</span>
+          <span class="k">距離 (Dist)</span><span class="v" id="sDist">-</span>
+          <span class="k">方位 / 仰角</span><span class="v" id="sAzEl">-</span>
+          <span class="k">地面像素</span><span class="v" id="sPx">-</span>
+        </div>
+        <div class="sel-actions" id="selActions" style="display:none;">
+          <button id="btnPinCurrent" class="sm">釘選此點</button>
+          <button id="btnFlyToSelected" class="sm accent" title="將相機設為此點離地 15m 並回望">🧭 設為觀察點</button>
+          <a id="selMapsLink" href="#" target="_blank">Google Maps</a>
+        </div>
+        <div id="selHint" style="color:#94a3b8;font-size:11px;margin-top:6px;">
+          電腦：滑鼠移動查詢、點擊釘選 ｜ 手機：單指拖曳、雙指縮放、輕點選取
+        </div>
       </div>
-      <div class="water-banner" id="waterBanner" style="display:none;">
-        <div class="water-title" id="wtName">-</div>
-        <div class="water-sub" id="wtMeta">-</div>
+      <div id="panePins" style="display:none;">
+        <div class="quick-row" style="justify-content:space-between;margin-bottom:4px;">
+          <span style="color:#94a3b8;font-size:11px;">點擊畫面新增釘選座標</span>
+          <button id="btnClearPins" class="sm">清除全部</button>
+        </div>
+        <div id="pinList"></div>
       </div>
-      <div class="info-grid">
-        <span class="k">緯度 (Lat)</span><span class="v" id="sLat">-</span>
-        <span class="k">經度 (Lon)</span><span class="v" id="sLon">-</span>
-        <span class="k">海拔 (Elev)</span><span class="v" id="sElev">-</span>
-        <span class="k">距離 (Dist)</span><span class="v" id="sDist">-</span>
-        <span class="k">方位 / 仰角</span><span class="v" id="sAzEl">-</span>
-        <span class="k">地面像素</span><span class="v" id="sPx">-</span>
-      </div>
-      <div class="sel-actions" id="selActions" style="display:none;">
-        <button id="btnPinCurrent">釘選此點</button>
-        <a id="selMapsLink" href="#" target="_blank">Google Maps</a>
-      </div>
-      <div id="selHint" style="color:#94a3b8;font-size:11px;margin-top:6px;">
-        電腦：滑鼠移動查詢、點擊釘選 ｜ 手機：單指拖曳、雙指縮放、輕點選取
-      </div>
-    </div>
-    <div class="card">
-      <h2><span>相機與渲染資訊</span></h2>
-      <div id="metaBox">載入中...</div>
-    </div>
-    <div class="card">
-      <h2><span>已釘選地點（點擊畫面新增）</span></h2>
-      <div style="color:#94a3b8;font-size:11px;">滾輪縮放、拖曳平移、點擊釘選座標與開啟地圖</div>
-      <div id="pinList"></div>
     </div>
   </aside>
 </div>
@@ -264,45 +431,32 @@
   </div>
 </div>
 
-<!-- 新增繪製 Modal -->
+<!-- 高畫質 CPU 繪製 Modal（專注輸出設定，相機參數統一由右側面板控制） -->
 <div class="modal-backdrop" id="renderModal">
   <div class="modal">
     <div class="modal-head">
-      <h3>新增地景繪製</h3>
+      <h3>📸 高畫質靜態繪製 (CPU)</h3>
       <button id="btnCloseRender">關閉</button>
     </div>
     <div class="modal-body">
+      <div class="cam-summary-box">
+        <div id="renderCamSummary">載入相機參數中...</div>
+        <button type="button" id="btnEditCameraFromModal" class="sm" title="關閉此視窗並回到右側面板微調相機位置與視角">✏️ 調整相機</button>
+      </div>
       <div class="quick-row">
-        <button type="button" id="btnFillCurrent">帶入目前畫面參數</button>
-        <button type="button" id="btnFillGpuAndRender" class="primary" style="background:#0284c7;border-color:#38bdf8;font-weight:700;" title="帶入 GPU 3D 即時視角畫面參數並立即啟動 CPU 高畫質渲染">🚀 套用 GPU 視角並直接渲染</button>
-        <button type="button" id="btnFillGpu" style="border-color:#38bdf8;" title="僅帶入 GPU 視角畫面參數至表單，可微調後再繪製">帶入 GPU 視角</button>
-        <button type="button" id="btnApplyFormToGpu" style="background:#0284c7;border-color:#38bdf8;color:#fff;font-weight:700;" title="將表單的經緯度、高度(MSL/AGL)、方位仰角、視角、投影、最大視距與霧濃度立即套用至 GPU 3D 模式">🎮 套用表單參數至 GPU</button>
-        <button type="button" id="btnFlyToSelected">以目前選取點為觀察點</button>
-        <select id="presetSelect" class="scene-select">
-          <option value="">-- 套用台灣景點範本 --</option>
-          <option value="yushan">玉山北峰望主峰 (1080p)</option>
-          <option value="taipei101">台北101 360° 全景 (3600×450)</option>
-          <option value="hehuan">合歡山主峰 180° 全景</option>
-          <option value="sunmoon">日月潭俯瞰群山</option>
-        </select>
+        <span style="color:#94a3b8;">輸出規格：</span>
+        <button type="button" class="sm out-preset" data-w="1920" data-h="1080" data-proj="pinhole">1080p (16:9)</button>
+        <button type="button" class="sm out-preset" data-w="3840" data-h="2160" data-proj="pinhole">4K (16:9)</button>
+        <button type="button" class="sm out-preset" data-w="2400" data-h="600" data-proj="equirectangular" data-hfov="180" data-vfov="45">180° 全景</button>
+        <button type="button" class="sm out-preset" data-w="3600" data-h="450" data-proj="equirectangular" data-hfov="360" data-vfov="45">360° 全景</button>
       </div>
       <form id="renderForm" class="form-grid">
-        <label>輸出名稱 (檔名)<input id="rfName" required placeholder="例如 my_view"></label>
-        <label>著色貼圖模式<select id="rfColorMode"><option value="orthophoto" selected>內政部正射影像 (空照貼圖)</option><option value="hypsometric">海拔漸層配色</option><option value="earth">經典大地色</option></select></label>
-        <label>近景貼圖品質<select id="rfOrthoQuality"><option value="extreme">極限 (~1.0m, zoom 17-18)</option><option value="ultra" selected>超高 (~1.8m, zoom 16-17)</option><option value="high">高 (~4.0m, zoom 15-16)</option><option value="medium">中 (~8.0m, zoom 14-15)</option><option value="low">一般 (~20m)</option></select></label>
-        <label>投影模式<select id="rfProj"><option value="pinhole">pinhole (針孔透視)</option><option value="equirectangular">equirectangular (等距角全景)</option></select></label>
-        <label>緯度 (Lat)<input id="rfLat" type="number" step="any" required value="23.4875"></label>
-        <label>經度 (Lon)<input id="rfLon" type="number" step="any" required value="120.9594"></label>
-        <label>觀察高度 (m)<input id="rfAlt" type="number" step="any" required value="3860"></label>
-        <label>高度基準<select id="rfAltMode"><option value="msl">MSL (海拔高度)</option><option value="agl">AGL (離地高度)</option></select></label>
-        <label>方位角 (0=北 90=東)<input id="rfAz" type="number" step="any" min="0" max="360" required value="185"></label>
-        <label>仰角 (-90 ~ 90)<input id="rfEl" type="number" step="any" min="-90" max="90" required value="0"></label>
-        <label>水平視角 HFOV (°)<input id="rfHfov" type="number" step="any" min="1" max="175" required value="65"></label>
-        <label>垂直視角 VFOV (°)<input id="rfVfov" type="number" step="any" min="1" max="175" required value="38"></label>
+        <label style="grid-column:span 2;">輸出名稱 (檔名)<input id="rfName" required placeholder="例如 yushan_az185"></label>
         <label>寬度 (px, ≤16384)<input id="rfWidth" type="number" min="64" max="16384" step="1" required value="1920"></label>
         <label>高度 (px, ≤8192)<input id="rfHeight" type="number" min="64" max="8192" step="1" required value="1080"></label>
-        <label>最大視距 (m)<input id="rfMaxDist" type="number" min="500" max="250000" step="any" value="75000"></label>
-        <label>霧濃度 (0=無霧, 留空用設定檔)<input id="rfHaze" type="number" min="0" max="10" step="any" placeholder="預設 0.72"></label>
+        <label>垂直視角 VFOV (°)<input id="rfVfov" type="number" step="0.1" min="1" max="175" required value="38"></label>
+        <label>著色貼圖模式<select id="rfColorMode"><option value="orthophoto" selected>內政部正射影像 (空照貼圖)</option><option value="hypsometric">海拔漸層配色</option><option value="earth">經典大地色</option></select></label>
+        <label style="grid-column:span 2;">近景貼圖品質<select id="rfOrthoQuality"><option value="extreme">極限 (~1.0m, zoom 17-18)</option><option value="ultra" selected>超高 (~1.8m, zoom 16-17)</option><option value="high">高 (~4.0m, zoom 15-16)</option><option value="medium">中 (~8.0m, zoom 14-15)</option><option value="low">一般 (~20m)</option></select></label>
         <label style="flex-direction:row;align-items:center;gap:6px;grid-column:span 2;">
           <input id="rfWater" type="checkbox" checked> 啟用河道／湖泊／海域水色繪製
         </label>

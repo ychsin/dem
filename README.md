@@ -111,6 +111,10 @@
 # （備選）僅下載內政部地政司一、二、三等三角點（約 2,500 筆，自動 TWD67 -> WGS84 轉換）
 .venv/bin/python tools/download_tw_triangulation.py
 
+# 下載日本國土地理院（GSI）全日本一～三等三角點（約 38,000 筆，含 10m DEM 標高，自動由 data/triangulation/ 載入）
+.venv/bin/python tools/download_jp_triangulation.py
+# 若也想納入四等三角點（約 108,000 筆）可加 --grades 1,2,3,4
+
 # 下載經濟部水利署全台河川面／湖泊水庫圖資並建立 20m 水體遮罩（與 20M DTM 海域結合，渲染時自動套用水色）
 .venv/bin/python tools/download_tw_water.py
 ```

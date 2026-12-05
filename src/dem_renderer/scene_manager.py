@@ -262,13 +262,17 @@ class SceneManager:
             if target_id in self._gpu_cache:
                 return self._gpu_cache[target_id]
 
+            min_cache_mtime: Optional[float] = None
             if act and act.scene_id == target_id:
                 meta = act.scene.metadata
+                if act.npz_path.exists():
+                    min_cache_mtime = act.npz_path.stat().st_mtime
             else:
                 p = self._resolve_scene_path(target_id)
                 if not p.exists():
                     return self._gpu_cache.get("_standalone")
                 meta = read_npz_metadata_fast(p)
+                min_cache_mtime = p.stat().st_mtime
 
             from dem_renderer.gpu_terrain import build_gpu_terrain
             pkg = build_gpu_terrain(
@@ -276,6 +280,7 @@ class SceneManager:
                 meta=meta,
                 registry=reg,
                 cache_dir=self.output_dir,
+                min_cache_mtime=min_cache_mtime,
             )
             self._gpu_cache[target_id] = pkg
             return pkg
@@ -669,6 +674,9 @@ class SceneManager:
                     return
                 self._job.logs.append("[Viewer] Loading rendered scene...")
             try:
+                with self._lock:
+                    self._gpu_cache.pop(sid, None)
+                    (self.output_dir / f"{sid}.gpu_cache.npz").unlink(missing_ok=True)
                 self.load_scene_by_id(sid)
                 with self._job_lock:
                     self._job.state, self._job.finished_at, self._job.proc = "succeeded", time.time(), None
