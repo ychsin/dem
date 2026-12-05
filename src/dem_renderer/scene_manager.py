@@ -357,6 +357,10 @@ class SceneManager:
         origin_lat: Optional[float] = None,
         origin_lon: Optional[float] = None,
         scene_id: Optional[str] = None,
+        fg_center_e: Optional[float] = None,
+        fg_center_n: Optional[float] = None,
+        near_center_e: Optional[float] = None,
+        near_center_n: Optional[float] = None,
     ) -> Dict[str, Any]:
         """Build sliding foreground/near clipmap patches around (center_e, center_n) in current ENU."""
         with self._lock:
@@ -386,20 +390,24 @@ class SceneManager:
         near_tex_res = None
 
         if update_fg:
+            fg_e = float(fg_center_e if fg_center_e is not None else center_e)
+            fg_n = float(fg_center_n if fg_center_n is not None else center_n)
             fg_bounds_res, fg_tex_res = build_gpu_fg_patch(
                 pkg=pkg,
-                center_e=float(center_e),
-                center_n=float(center_n),
+                center_e=fg_e,
+                center_n=fg_n,
                 registry=reg,
             )
             if fg_bounds_res is not None and fg_tex_res is not None:
                 payload["fg_texture.jpg"] = _encode_north_up_jpeg(fg_tex_res, quality=92)
 
         if update_near:
+            near_e = float(near_center_e if near_center_e is not None else center_e)
+            near_n = float(near_center_n if near_center_n is not None else center_n)
             near_bounds_res, near_h_res, near_tex_res = build_gpu_near_patch(
                 pkg=pkg,
-                center_e=float(center_e),
-                center_n=float(center_n),
+                center_e=near_e,
+                center_n=near_n,
                 registry=reg,
             )
             payload["near_height.bin"] = np.ascontiguousarray(near_h_res, dtype=np.float32).tobytes()

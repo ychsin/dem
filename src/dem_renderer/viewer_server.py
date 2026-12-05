@@ -308,6 +308,10 @@ def make_manager_handler(
                 try:
                     center_e = float(body.get("center_e", 0.0))
                     center_n = float(body.get("center_n", 0.0))
+                    fg_center_e = float(body["fg_center_e"]) if body.get("fg_center_e") is not None else None
+                    fg_center_n = float(body["fg_center_n"]) if body.get("fg_center_n") is not None else None
+                    near_center_e = float(body["near_center_e"]) if body.get("near_center_e") is not None else None
+                    near_center_n = float(body["near_center_n"]) if body.get("near_center_n") is not None else None
                     update_fg = bool(body.get("update_fg", True))
                     update_near = bool(body.get("update_near", False))
                     origin_lat = float(body["origin_lat"]) if body.get("origin_lat") is not None else None
@@ -319,6 +323,10 @@ def make_manager_handler(
                         update_near=update_near,
                         origin_lat=origin_lat,
                         origin_lon=origin_lon,
+                        fg_center_e=fg_center_e,
+                        fg_center_n=fg_center_n,
+                        near_center_e=near_center_e,
+                        near_center_n=near_center_n,
                     )
                     if not res.get("ok"):
                         return self._send_json(HTTPStatus.NOT_FOUND, res)

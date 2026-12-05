@@ -127,6 +127,9 @@ class GPUViewer {
     uniform vec2 u_z_bounds;
     uniform float u_r_eff;
     uniform float u_step_factor;
+    uniform float u_min_step_factor;
+    uniform float u_slope_bound;
+    uniform float u_pixel_scale;
     uniform int u_max_steps;
 
     uniform float u_haze_distance;
@@ -194,27 +197,51 @@ class GPUViewer {
       return sampleHeightTex(u_heightMap, farUV);
     }
 
-    vec3 sampleOrthoTex(sampler2D tex, vec2 uv) {
+    vec3 sampleOrthoTexGrad(sampler2D tex, vec2 uv, vec2 dUVdx, vec2 dUVdy) {
       vec2 clamped = clamp(uv, 0.0, 1.0);
       vec2 texSize = vec2(textureSize(tex, 0));
-      vec2 orthoUV = (clamped * (texSize - 1.0) + 0.5) / texSize;
-      return texture(tex, orthoUV).rgb;
+      vec2 scale = (texSize - 1.0) / texSize;
+      vec2 orthoUV = clamped * scale + 0.5 / texSize;
+      return textureGrad(tex, orthoUV, dUVdx * scale, dUVdy * scale).rgb;
     }
 
-    vec3 sampleOrthoAt(vec2 pxy) {
-      vec2 farUV = (pxy - u_bounds.xy) / (u_bounds.zw - u_bounds.xy);
-      vec3 col = sampleOrthoTex(u_orthoMap, farUV);
+    vec3 sampleOrthoAt(vec2 pxy, vec2 dPdx, vec2 dPdy) {
+      vec2 farSpan = u_bounds.zw - u_bounds.xy;
+      vec2 farUV = (pxy - u_bounds.xy) / farSpan;
+      vec3 col = sampleOrthoTexGrad(u_orthoMap, farUV, dPdx / farSpan, dPdy / farSpan);
       if (u_has_near_ortho == 1) {
-        vec2 nearUV = (pxy - u_near_bounds.xy) / (u_near_bounds.zw - u_near_bounds.xy);
-        vec3 nearCol = sampleOrthoTex(u_nearOrthoMap, nearUV);
-        col = mix(col, nearCol, boxBlendWeight(nearUV));
+        vec2 nearSpan = u_near_bounds.zw - u_near_bounds.xy;
+        vec2 nearUV = (pxy - u_near_bounds.xy) / nearSpan;
+        float nw = boxBlendWeight(nearUV);
+        if (nw > 0.0) {
+          vec3 nearCol = sampleOrthoTexGrad(u_nearOrthoMap, nearUV, dPdx / nearSpan, dPdy / nearSpan);
+          col = mix(col, nearCol, nw);
+        }
       }
       if (u_has_fg_ortho == 1) {
-        vec2 fgUV = (pxy - u_fg_bounds.xy) / (u_fg_bounds.zw - u_fg_bounds.xy);
-        vec3 fgCol = sampleOrthoTex(u_fgOrthoMap, fgUV);
-        col = mix(col, fgCol, boxBlendWeight(fgUV));
+        vec2 fgSpan = u_fg_bounds.zw - u_fg_bounds.xy;
+        vec2 fgUV = (pxy - u_fg_bounds.xy) / fgSpan;
+        float fw = boxBlendWeight(fgUV);
+        if (fw > 0.0) {
+          vec3 fgCol = sampleOrthoTexGrad(u_fgOrthoMap, fgUV, dPdx / fgSpan, dPdy / fgSpan);
+          col = mix(col, fgCol, fw);
+        }
       }
       return col;
+    }
+
+    vec3 shadeTerrain(vec3 pHit, float tHit, vec3 skyCol, vec2 dPdx, vec2 dPdy) {
+      vec3 orthoColor = sampleOrthoAt(pHit.xy, dPdx, dPdy);
+      if (u_haze_distance > 0.0 && u_haze_density > 0.0) {
+        float haze = 1.0 - exp(-(tHit * u_haze_density) / u_haze_distance);
+        haze = clamp(haze, 0.0, u_haze_max_opacity);
+        orthoColor = mix(orthoColor, u_haze_color, haze);
+      }
+      // World-space fade near DEM box walls (camera-position & view-angle invariant)
+      vec2 distToWall = min(pHit.xy - u_bounds.xy, u_bounds.zw - pHit.xy);
+      float edgeDist = min(distToWall.x, distToWall.y);
+      float edgeFade = smoothstep(200.0, 4500.0, edgeDist);
+      return mix(skyCol, orthoColor, edgeFade);
     }
 
     void main() {
@@ -245,64 +272,125 @@ class GPUViewer {
         skyCol = mix(u_sky_horizon, u_sky_below, clamp(-du * 4.0, 0.0, 1.0));
       }
 
-      float tEnter, tExit;
-      bool inBox = intersectBox2D(ro.xy, rd.xy, u_bounds.xy, u_bounds.zw, tEnter, tExit);
-      if (!inBox || tExit <= tEnter) {
-        fragColor = vec4(skyCol, 1.0);
-        return;
-      }
+      float zCeiling = u_z_bounds.y + 120.0;
+      float tEnter = 0.0;
+      float tExit = 0.0;
+      bool canHit = !(ro.z > zCeiling && rd.z >= 0.0)
+        && intersectBox2D(ro.xy, rd.xy, u_bounds.xy, u_bounds.zw, tEnter, tExit)
+        && tExit > tEnter;
 
       float t = max(1.0, tEnter);
+      if (canHit && ro.z > zCeiling && rd.z < -1e-5) {
+        float tTop = (zCeiling - ro.z) / rd.z;
+        t = max(t, tTop);
+        if (t > tExit) canHit = false;
+      }
+
+      float horizSpeed = length(rd.xy);
+      float closeRate = max(0.35, u_slope_bound * horizSpeed - rd.z);
+
       bool hit = false;
       float tPrev = t;
+      float hPrev = 1.0;
       float tHit = tExit;
 
-      for (int i = 0; i < 420; i++) {
-        if (i >= u_max_steps || t > tExit) break;
-        vec3 p = ro + t * rd;
-        float r2 = p.x * p.x + p.y * p.y;
-        float elevCurv = sampleHeightAt(p.xy) - r2 / (2.0 * u_r_eff);
+      // Sub-pixel silhouette anti-aliasing tracker (1-pixel cone coverage along grazing ridges)
+      float bestGrazeCov = 0.0;
+      float bestGrazeT = -1.0;
+      vec3 bestGrazePos = vec3(0.0);
 
-        if (p.z <= elevCurv) {
-          hit = true;
-          float ta = tPrev;
-          float tb = t;
-          for (int k = 0; k < 7; k++) {
-            float tm = (ta + tb) * 0.5;
-            vec3 pm = ro + tm * rd;
-            float r2m = pm.x * pm.x + pm.y * pm.y;
-            float emCurv = sampleHeightAt(pm.xy) - r2m / (2.0 * u_r_eff);
-            if (pm.z <= emCurv) tb = tm;
-            else ta = tm;
+      if (canHit) {
+        for (int i = 0; i < 600; i++) {
+          if (i >= u_max_steps) break;
+          vec3 p = ro + t * rd;
+          if (rd.z >= 0.0 && p.z > zCeiling) break;
+
+          float r2 = p.x * p.x + p.y * p.y;
+          float elevCurv = sampleHeightAt(p.xy) - r2 / (2.0 * u_r_eff);
+          float hDiff = p.z - elevCurv;
+
+          if (hDiff <= 0.0) {
+            hit = true;
+            float ta = tPrev;
+            float tb = t;
+            float ha = hPrev;
+            float hb = hDiff;
+            for (int k = 0; k < 8; k++) {
+              float tm = (ta + tb) * 0.5;
+              vec3 pm = ro + tm * rd;
+              float r2m = pm.x * pm.x + pm.y * pm.y;
+              float emCurv = sampleHeightAt(pm.xy) - r2m / (2.0 * u_r_eff);
+              float hm = pm.z - emCurv;
+              if (hm <= 0.0) {
+                tb = tm;
+                hb = hm;
+              } else {
+                ta = tm;
+                ha = hm;
+              }
+            }
+            float frac = clamp(ha / max(1e-4, ha - hb), 0.0, 1.0);
+            tHit = mix(ta, tb, frac);
+            break;
           }
-          tHit = (ta + tb) * 0.5;
-          break;
+
+          // Record grazing ridge silhouette within 1 screen pixel of the ray center
+          if (t > 20.0) {
+            float pxH = t * u_pixel_scale;
+            if (hDiff < pxH) {
+              float cov = clamp(1.0 - hDiff / max(pxH, 1e-4), 0.0, 1.0);
+              bool sameRidge = (bestGrazeT > 0.0 && (t - bestGrazeT) < max(300.0, bestGrazeT * 0.05));
+              if (bestGrazeT < 0.0 || (sameRidge && cov > bestGrazeCov) || (!sameRidge && cov > bestGrazeCov + 0.2)) {
+                bestGrazeCov = cov;
+                bestGrazeT = t;
+                bestGrazePos = p;
+              }
+            }
+          }
+
+          if (t >= tExit) break;
+
+          tPrev = t;
+          hPrev = hDiff;
+
+          // Clearance-adaptive Lipschitz stepping: fast over valleys, ultra-fine near ridge crests
+          float minStep = max(2.5, t * u_min_step_factor);
+          float maxStep = clamp(t * u_step_factor, 24.0, 320.0);
+          float safeStep = hDiff / closeRate;
+          float stepSize = clamp(safeStep, minStep, maxStep);
+          t = min(t + stepSize, tExit);
         }
-        tPrev = t;
-        float stepSize = max(6.0, t * u_step_factor);
-        t += stepSize;
       }
 
-      if (!hit) {
-        fragColor = vec4(skyCol, 1.0);
-        return;
-      }
-
+      // Compute uniform-control-flow derivatives so 2x2 silhouette quads never corrupt mipmap LOD
       vec3 pHit = ro + tHit * rd;
-      vec3 orthoColor = sampleOrthoAt(pHit.xy);
+      float depthForGrad = hit ? tHit : -1.0e6;
+      vec2 dPdx = dFdx(pHit.xy);
+      vec2 dPdy = dFdy(pHit.xy);
+      float dTdx = abs(dFdx(depthForGrad));
+      float dTdy = abs(dFdy(depthForGrad));
 
-      if (u_haze_distance > 0.0 && u_haze_density > 0.0) {
-        float haze = 1.0 - exp(-(tHit * u_haze_density) / u_haze_distance);
-        haze = clamp(haze, 0.0, u_haze_max_opacity);
-        orthoColor = mix(orthoColor, u_haze_color, haze);
+      vec3 bgCol = skyCol;
+      if (hit) {
+        float pxMeters = max(1.0, tHit * u_pixel_scale);
+        float dtThresh = max(150.0, tHit * 0.12);
+        float maxGrad2 = max(pxMeters * 6.0, 20.0);
+        maxGrad2 *= maxGrad2;
+        if (dTdx > dtThresh || dTdy > dtThresh || dot(dPdx, dPdx) > maxGrad2 || dot(dPdy, dPdy) > maxGrad2) {
+          dPdx = vec2(pxMeters, 0.0);
+          dPdy = vec2(0.0, pxMeters);
+        }
+        bgCol = shadeTerrain(pHit, tHit, skyCol, dPdx, dPdy);
       }
 
-      // Smooth fade out to sky/haze horizon near box exit to prevent hard cutoff edge
-      float distToExit = tExit - tHit;
-      float edgeFade = smoothstep(100.0, 3500.0, distToExit);
-      orthoColor = mix(skyCol, orthoColor, edgeFade);
+      // Composite 1-pixel grazing ridge AA only on real silhouettes (separated in depth or against sky)
+      if (bestGrazeCov > 0.001 && (!hit || (tHit - bestGrazeT) > max(150.0, bestGrazeT * 0.06))) {
+        float gPx = max(1.0, bestGrazeT * u_pixel_scale);
+        vec3 grazeCol = shadeTerrain(bestGrazePos, bestGrazeT, skyCol, vec2(gPx, 0.0), vec2(0.0, gPx));
+        bgCol = mix(bgCol, grazeCol, bestGrazeCov);
+      }
 
-      fragColor = vec4(orthoColor, 1.0);
+      fragColor = vec4(bgCol, 1.0);
     }`;
 
     this.program = this.createProgram(vsSource, fsSource);
@@ -566,6 +654,10 @@ class GPUViewer {
       this.camPos[2] = newCamPos[2];
     }
     this._lastOverlayKey = "";
+    this.frameCount = 0;
+    this._activeTimeMs = 0;
+    this.lastFrameTime = performance.now();
+    this.lastFpsUpdate = this.lastFrameTime;
     this.renderOverlay(true);
     this.requestRender(true);
     this.notifyMetaBox(true);
@@ -782,14 +874,9 @@ class GPUViewer {
     });
   }
 
-  maybeStreamNearPatches(now) {
-    if (!this.autoStreamEnabled || this.isLoadingTerrain || this.isStreamingPatch) return;
-    if (!this.meta || !this.meta.bounds) return;
-    if (now - this._lastStreamFailureTime < 4000) return;
-    if (now - this._lastStreamCheckTime < 250) return;
-    this._lastStreamCheckTime = now;
-
-    const b = this.meta.bounds;
+  computePatchTargets() {
+    const b = this.meta?.bounds;
+    if (!b) return null;
     const clampCenter = (e, n, half) => {
       const minX = b.x0 + half, maxX = b.x1 - half;
       const minY = b.y0 + half, maxY = b.y1 - half;
@@ -798,41 +885,69 @@ class GPUViewer {
         minY > maxY ? 0.5 * (b.y0 + b.y1) : Math.max(minY, Math.min(maxY, n)),
       ];
     };
+    const fwdX = Math.sin(this.azimuth);
+    const fwdY = Math.cos(this.azimuth);
+    const fb = this.meta.fg_bounds;
+    const nb = this.meta.near_bounds;
+    const fgHalf = fb ? 0.5 * Math.min(fb.x1 - fb.x0, fb.y1 - fb.y0) : 4000;
+    const nearHalf = nb ? 0.5 * Math.min(nb.x1 - nb.x0, nb.y1 - nb.y0) : 12000;
+    const fgLook = Math.min(2400, fgHalf * 0.55);
+    const nearLook = Math.min(6000, nearHalf * 0.45);
+    return {
+      fgHalf,
+      nearHalf,
+      fgTarget: clampCenter(this.camPos[0] + fwdX * fgLook, this.camPos[1] + fwdY * fgLook, fgHalf),
+      nearTarget: clampCenter(this.camPos[0] + fwdX * nearLook, this.camPos[1] + fwdY * nearLook, nearHalf),
+    };
+  }
+
+  maybeStreamNearPatches(now) {
+    if (!this.autoStreamEnabled || this.isLoadingTerrain || this.isStreamingPatch || this.isDragging) return;
+    if (!this.meta || !this.meta.bounds) return;
+    if (now - this._lastStreamFailureTime < 4000) return;
+    if (now - this._lastStreamCheckTime < 250) return;
+    this._lastStreamCheckTime = now;
+
+    const targets = this.computePatchTargets();
+    if (!targets) return;
 
     let needFg = false;
     let urgentFg = false;
     const fb = this.meta.fg_bounds;
     if (fb) {
-      const fgHalf = 0.5 * Math.min(fb.x1 - fb.x0, fb.y1 - fb.y0);
       const fgCx = 0.5 * (fb.x0 + fb.x1);
       const fgCy = 0.5 * (fb.y0 + fb.y1);
-      const [tx, ty] = clampCenter(this.camPos[0], this.camPos[1], fgHalf);
-      const distFg = Math.hypot(tx - fgCx, ty - fgCy);
-      if (distFg > Math.max(1200, fgHalf * 0.45)) needFg = true;
-      if (distFg > Math.max(2200, fgHalf * 0.78)) urgentFg = true;
+      const distFg = Math.hypot(targets.fgTarget[0] - fgCx, targets.fgTarget[1] - fgCy);
+      if (distFg > Math.max(1400, targets.fgHalf * 0.48)) needFg = true;
+      if (distFg > Math.max(2400, targets.fgHalf * 0.80)) urgentFg = true;
     }
 
     let needNear = false;
     let urgentNear = false;
     const nb = this.meta.near_bounds;
     if (nb) {
-      const nearHalf = 0.5 * Math.min(nb.x1 - nb.x0, nb.y1 - nb.y0);
       const nearCx = 0.5 * (nb.x0 + nb.x1);
       const nearCy = 0.5 * (nb.y0 + nb.y1);
-      const [tx, ty] = clampCenter(this.camPos[0], this.camPos[1], nearHalf);
-      const distNear = Math.hypot(tx - nearCx, ty - nearCy);
-      if (distNear > Math.max(4500, nearHalf * 0.45)) needNear = true;
-      if (distNear > Math.max(8500, nearHalf * 0.78)) urgentNear = true;
+      const distNear = Math.hypot(targets.nearTarget[0] - nearCx, targets.nearTarget[1] - nearCy);
+      if (distNear > Math.max(4800, targets.nearHalf * 0.48)) needNear = true;
+      if (distNear > Math.max(8800, targets.nearHalf * 0.80)) urgentNear = true;
     }
 
     if (!needFg && !needNear) return;
     const stillMoving = (now - this._lastCamMoveTime) < 350;
     if (stillMoving && !urgentFg && !urgentNear) return;
 
-    this.streamNearPatches(this.camPos[0], this.camPos[1], needFg, needNear);
+    this.streamNearPatches(
+      this.camPos[0],
+      this.camPos[1],
+      needFg,
+      needNear,
+      targets.fgTarget,
+      targets.nearTarget
+    );
   }
 
-  async streamNearPatches(centerE, centerN, updateFg, updateNear) {
+  async streamNearPatches(centerE, centerN, updateFg, updateNear, fgTarget = null, nearTarget = null) {
     if (this.isStreamingPatch || this.isLoadingTerrain || !this.meta) return;
     const originBefore = this.meta.enu_origin
       ? { lat: this.meta.enu_origin.lat, lon: this.meta.enu_origin.lon }
@@ -850,17 +965,26 @@ class GPUViewer {
     this.updateHUD();
 
     try {
+      const reqBody = {
+        center_e: centerE,
+        center_n: centerN,
+        update_fg: updateFg,
+        update_near: updateNear,
+        origin_lat: originBefore ? originBefore.lat : null,
+        origin_lon: originBefore ? originBefore.lon : null,
+      };
+      if (fgTarget) {
+        reqBody.fg_center_e = fgTarget[0];
+        reqBody.fg_center_n = fgTarget[1];
+      }
+      if (nearTarget) {
+        reqBody.near_center_e = nearTarget[0];
+        reqBody.near_center_n = nearTarget[1];
+      }
       const resp = await fetch("/api/gpu/stream_patch", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          center_e: centerE,
-          center_n: centerN,
-          update_fg: updateFg,
-          update_near: updateNear,
-          origin_lat: originBefore ? originBefore.lat : null,
-          origin_lon: originBefore ? originBefore.lon : null,
-        }),
+        body: JSON.stringify(reqBody),
       });
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const data = await resp.json();
@@ -887,15 +1011,26 @@ class GPUViewer {
 
       if (!sameOrigin() || this.isLoadingTerrain) return;
 
+      // Guard against applying an outdated patch if the camera reversed while downloading
+      const curTargets = this.computePatchTargets();
+      const isCloser = (newB, oldB, curT) => {
+        if (!curT || !oldB) return true;
+        const ncx = 0.5 * (newB.x0 + newB.x1), ncy = 0.5 * (newB.y0 + newB.y1);
+        const ocx = 0.5 * (oldB.x0 + oldB.x1), ocy = 0.5 * (oldB.y0 + oldB.y1);
+        const dNew = Math.hypot(curT[0] - ncx, curT[1] - ncy);
+        const dOld = Math.hypot(curT[0] - ocx, curT[1] - ocy);
+        return dNew <= dOld + 200.0;
+      };
+
       const gl = this.gl;
       let patchApplied = false;
-      if (fgImg && data.fg_bounds) {
+      if (fgImg && data.fg_bounds && isCloser(data.fg_bounds, this.meta.fg_bounds, curTargets?.fgTarget)) {
         if (this.fgOrthoTex) gl.deleteTexture(this.fgOrthoTex);
         this.fgOrthoTex = this.uploadOrthoTexture(fgImg);
         this.meta.fg_bounds = data.fg_bounds;
         patchApplied = true;
       }
-      if (data.near_bounds && nearHBuf) {
+      if (data.near_bounds && nearHBuf && isCloser(data.near_bounds, this.meta.near_bounds, curTargets?.nearTarget)) {
         if (this.nearHeightTex) gl.deleteTexture(this.nearHeightTex);
         this.nearHeightData = new Float32Array(nearHBuf);
         this.nearHeightTex = this.uploadHeightTexture(this.nearHeightData, data.near_bounds.nx, data.near_bounds.ny);
@@ -909,6 +1044,13 @@ class GPUViewer {
         patchApplied = true;
       }
       if (patchApplied) {
+        // Reset FPS window after synchronous 4K texture upload so upload pause never downgrades autoScale
+        const tNow = performance.now();
+        this.frameCount = 0;
+        this._activeTimeMs = 0;
+        this.lastFrameTime = tNow;
+        this.lastFpsUpdate = tNow;
+        this._lastStreamCheckTime = 0;
         // Wake GPU for a single frame to present freshly streamed high-res tiles, then return to idle
         this.requestRender(false);
       }
@@ -926,17 +1068,27 @@ class GPUViewer {
     const gl = this.gl;
     const rawDpr = window.devicePixelRatio || 1;
     let renderScale = Math.min(rawDpr, 2.0);
-    let stepFactor = 0.018;
-    let maxSteps = 420;
+    let stepFactor = 0.012;
+    let minStepFactor = 0.0012;
+    let slopeBound = 2.6;
+    let maxSteps = 580;
     if (this.qualityMode === "perf") {
       renderScale = Math.min(rawDpr, 1.0) * 0.7;
-      stepFactor = 0.022;
-      maxSteps = 360;
+      stepFactor = 0.020;
+      minStepFactor = 0.0026;
+      slopeBound = 2.1;
+      maxSteps = 400;
     } else if (this.qualityMode === "auto") {
       renderScale = Math.min(rawDpr, 1.75) * this.autoScale;
+      stepFactor = 0.015;
+      minStepFactor = 0.0016;
+      slopeBound = 2.4;
+      maxSteps = 500;
       if (this.autoScale <= 0.7) {
-        stepFactor = 0.021;
-        maxSteps = 380;
+        stepFactor = 0.018;
+        minStepFactor = 0.0022;
+        slopeBound = 2.2;
+        maxSteps = 440;
       }
     }
     const w = Math.max(1, Math.round(this.canvas.clientWidth * renderScale));
@@ -945,6 +1097,10 @@ class GPUViewer {
       this.canvas.width = w;
       this.canvas.height = h;
     }
+    const aspect = w / Math.max(1, h);
+    const pixelScale = this.projection === 1
+      ? Math.PI / Math.max(1, h)
+      : (2.0 * Math.tan(this.hfov * 0.5) / aspect) / Math.max(1, h);
 
     gl.viewport(0, 0, w, h);
     gl.useProgram(this.program);
@@ -953,9 +1109,12 @@ class GPUViewer {
     gl.uniform1f(gl.getUniformLocation(this.program, "u_azimuth"), this.azimuth);
     gl.uniform1f(gl.getUniformLocation(this.program, "u_elevation"), this.elevation);
     gl.uniform1f(gl.getUniformLocation(this.program, "u_hfov"), this.hfov);
-    gl.uniform1f(gl.getUniformLocation(this.program, "u_aspect"), w / Math.max(1, h));
+    gl.uniform1f(gl.getUniformLocation(this.program, "u_aspect"), aspect);
     gl.uniform1i(gl.getUniformLocation(this.program, "u_projection"), this.projection);
     gl.uniform1f(gl.getUniformLocation(this.program, "u_step_factor"), stepFactor);
+    gl.uniform1f(gl.getUniformLocation(this.program, "u_min_step_factor"), minStepFactor);
+    gl.uniform1f(gl.getUniformLocation(this.program, "u_slope_bound"), slopeBound);
+    gl.uniform1f(gl.getUniformLocation(this.program, "u_pixel_scale"), pixelScale);
     gl.uniform1i(gl.getUniformLocation(this.program, "u_max_steps"), maxSteps);
 
     const b = this.meta.bounds;

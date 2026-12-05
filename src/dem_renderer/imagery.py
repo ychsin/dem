@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import math
+import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Optional, Tuple
@@ -61,6 +62,15 @@ class OrthophotoSource:
         self.max_tiles_per_query = max_tiles_per_query
         self.timeout = timeout
         self.max_workers = max_workers
+        self._tls = threading.local()
+
+    def _session(self) -> requests.Session:
+        sess = getattr(self._tls, "session", None)
+        if sess is None:
+            sess = requests.Session()
+            sess.headers.update(HTTP_HEADERS)
+            self._tls.session = sess
+        return sess
 
     @classmethod
     def default(cls) -> "OrthophotoSource":
@@ -91,31 +101,39 @@ class OrthophotoSource:
             except Exception:
                 tile_file.unlink(missing_ok=True)
 
-        # Primary request (NLSC WMTS)
+        # Primary request (NLSC WMTS) with connection reuse and 1 retry on transient error
         url = self.url_template.format(z=z, x=x, y=y)
-        try:
-            r = requests.get(url, timeout=self.timeout, headers=HTTP_HEADERS)
-            if r.status_code == 200 and len(r.content) > 2000:
-                raw = r.content
-                with Image.open(io.BytesIO(raw)) as img:
-                    arr = np.asarray(img.convert("RGB"), dtype=np.uint8)
-                tile_file.parent.mkdir(parents=True, exist_ok=True)
-                tile_file.write_bytes(raw)
-                return arr
-        except Exception:
-            pass
-
-        # Fallback request (ESRI World Imagery)
-        if self.fallback_template:
+        sess = self._session()
+        primary_transient_err = False
+        for attempt in range(2):
             try:
-                url_fb = self.fallback_template.format(z=z, x=x, y=y)
-                r_fb = requests.get(url_fb, timeout=self.timeout, headers=HTTP_HEADERS)
-                if r_fb.status_code == 200 and len(r_fb.content) > 1000:
-                    raw = r_fb.content
+                r = sess.get(url, timeout=self.timeout)
+                if r.status_code == 200 and len(r.content) > 2000:
+                    raw = r.content
                     with Image.open(io.BytesIO(raw)) as img:
                         arr = np.asarray(img.convert("RGB"), dtype=np.uint8)
                     tile_file.parent.mkdir(parents=True, exist_ok=True)
                     tile_file.write_bytes(raw)
+                    return arr
+                if r.status_code >= 500 or r.status_code == 429:
+                    primary_transient_err = True
+                    continue
+                break
+            except Exception:
+                primary_transient_err = True
+
+        # Fallback request (ESRI World Imagery); avoid poisoning primary cache on transient NLSC timeouts
+        if self.fallback_template:
+            try:
+                url_fb = self.fallback_template.format(z=z, x=x, y=y)
+                r_fb = sess.get(url_fb, timeout=self.timeout)
+                if r_fb.status_code == 200 and len(r_fb.content) > 1000:
+                    raw = r_fb.content
+                    with Image.open(io.BytesIO(raw)) as img:
+                        arr = np.asarray(img.convert("RGB"), dtype=np.uint8)
+                    if not primary_transient_err:
+                        tile_file.parent.mkdir(parents=True, exist_ok=True)
+                        tile_file.write_bytes(raw)
                     return arr
             except Exception:
                 pass
@@ -131,7 +149,12 @@ class OrthophotoSource:
     ) -> Optional[np.ndarray]:
         """Fetch tiles and reproject to bottom-up ENU RGB array of shape (ny, nx, 3) uint8."""
         ny, nx = dst_shape
-        z, x0, y0, x1, y1 = self._choose_zoom(bbox_wgs84.expanded(0.01), target_res_m)
+        span_deg = max(
+            bbox_wgs84.max_lon - bbox_wgs84.min_lon,
+            bbox_wgs84.max_lat - bbox_wgs84.min_lat,
+        )
+        pad_deg = min(0.01, max(0.0005, span_deg * 0.02))
+        z, x0, y0, x1, y1 = self._choose_zoom(bbox_wgs84.expanded(pad_deg), target_res_m)
         nx_tiles = x1 - x0 + 1
         ny_tiles = y1 - y0 + 1
         mosaic = np.zeros((3, ny_tiles * 256, nx_tiles * 256), dtype=np.uint8)

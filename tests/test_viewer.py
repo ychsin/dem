@@ -576,13 +576,17 @@ def test_gpu_dynamic_patch_streaming(tmp_path):
     try:
         base = f"http://127.0.0.1:{srv.server_address[1]}"
 
-        with patch("dem_renderer.gpu_terrain.build_gpu_fg_patch", return_value=(fg_b, fg_tex)), \
-             patch("dem_renderer.gpu_terrain.build_gpu_near_patch", return_value=(near_b, near_h, near_tex)):
+        with patch("dem_renderer.gpu_terrain.build_gpu_fg_patch", return_value=(fg_b, fg_tex)) as mock_fg, \
+             patch("dem_renderer.gpu_terrain.build_gpu_near_patch", return_value=(near_b, near_h, near_tex)) as mock_near:
             req = urllib.request.Request(
                 f"{base}/api/gpu/stream_patch",
                 data=json.dumps({
                     "center_e": 6000.0,
                     "center_n": -6000.0,
+                    "fg_center_e": 7500.0,
+                    "fg_center_n": -4500.0,
+                    "near_center_e": 9000.0,
+                    "near_center_n": -3000.0,
                     "update_fg": True,
                     "update_near": True,
                     "origin_lat": 23.5,
@@ -593,6 +597,10 @@ def test_gpu_dynamic_patch_streaming(tmp_path):
             )
             res = json.loads(urllib.request.urlopen(req).read())
             assert res["ok"] is True and res["stale"] is False
+            assert mock_fg.call_args.kwargs["center_e"] == pytest.approx(7500.0)
+            assert mock_fg.call_args.kwargs["center_n"] == pytest.approx(-4500.0)
+            assert mock_near.call_args.kwargs["center_e"] == pytest.approx(9000.0)
+            assert mock_near.call_args.kwargs["center_n"] == pytest.approx(-3000.0)
             pid = res["patch_id"]
             assert res["fg_bounds"]["x1"] == pytest.approx(fg_b[2])
             assert res["near_bounds"]["nx"] == near_h.shape[1]
