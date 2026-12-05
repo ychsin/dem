@@ -9,6 +9,7 @@ import urllib.request
 from http.server import ThreadingHTTPServer
 
 import numpy as np
+import pytest
 
 from dem_renderer.io_format import SceneBundle, save_scene
 from dem_renderer.viewer_server import _pack_binary_buffers, make_handler
@@ -321,22 +322,375 @@ def test_gpu_terrain_endpoints_and_package(tmp_path):
         fgtex_resp = urllib.request.urlopen(f"{base}/api/gpu/fg_texture.jpg").read()
         assert fgtex_resp[:3] == b"\xff\xd8\xff"
 
-        # Test recenter endpoint with mocked build_gpu_terrain
+        # Test recenter endpoint with mocked build_gpu_terrain (including agl, radius_m, haze_density)
         from unittest.mock import patch
-        with patch("dem_renderer.gpu_terrain.build_gpu_terrain", return_value=pkg):
+        with patch("dem_renderer.gpu_terrain.build_gpu_terrain", return_value=pkg) as mock_build:
             recenter_req = urllib.request.Request(
                 f"{base}/api/gpu/recenter",
-                data=json.dumps({"lat": 24.1, "lon": 121.3, "alt": 2500.0}).encode(),
+                data=json.dumps({
+                    "lat": 24.1, "lon": 121.3, "alt": 50.0,
+                    "alt_mode": "agl", "radius_m": 60000.0, "haze_density": 0.0,
+                }).encode(),
                 headers={"Content-Type": "application/json"},
                 method="POST",
             )
             recenter_res = json.loads(urllib.request.urlopen(recenter_req).read())
             assert recenter_res["scene_id"] == "test_gpu"
             assert recenter_res["bounds"]["nx"] == 10
+            assert recenter_res["radius_m"] == pytest.approx(5000.0)
+            assert recenter_res["shading"]["haze_density"] == pytest.approx(0.0)
+            # AGL resolved against pkg.near_height_f32 center + 50.0m
+            assert recenter_res["cam_z_enu"] == pytest.approx(float(h_arr[5, 5]) + 50.0)
+            assert mock_build.call_args.kwargs["radius_m"] == pytest.approx(60000.0)
+
+        # Verify /api/info exposes default_range_m and gpu_radius_m from config
+        info_resp = json.loads(urllib.request.urlopen(f"{base}/api/info").read())
+        assert info_resp["default_range_m"] == pytest.approx(75000.0)
+        assert info_resp["gpu_radius_m"] == pytest.approx(75000.0)
     finally:
         mgr.close()
         srv.shutdown()
         srv.server_close()
+
+
+def test_dem_range_config_and_cache_invalidation(tmp_path):
+    """Verify default 75km DEM range, YAML config overrides, hot-reload, and GPU cache invalidation."""
+    from pathlib import Path
+    from dem_renderer.dem.registry import DEFAULT_DEM_RANGE_M, DEMRegistry
+    from dem_renderer.gpu_terrain import _load_cached_gpu_terrain, GPU_CACHE_VERSION
+    from dem_renderer.pipeline import RenderOptions
+    from dem_renderer.scene_manager import SceneManager
+
+    # 1. Code defaults and project config/dem_sources.yaml default to 75km
+    assert DEFAULT_DEM_RANGE_M == pytest.approx(75_000.0)
+    assert RenderOptions().max_distance_m == pytest.approx(75_000.0)
+    proj_root = Path(__file__).resolve().parents[1]
+    proj_reg = DEMRegistry.from_yaml(proj_root / "config" / "dem_sources.yaml")
+    assert proj_reg.default_range_m == pytest.approx(75_000.0)
+    assert proj_reg.gpu_terrain.radius_m == pytest.approx(75_000.0)
+
+    # 2. Custom YAML: default_range_m propagates to gpu_terrain.radius_m when radius_m omitted
+    cfg = tmp_path / "custom_dem.yaml"
+    cfg.write_text(
+        """
+cache_dir: "cache"
+default_range_m: 92000.0
+gpu_terrain:
+  near_radius_m: 15000.0
+sources: []
+""",
+        encoding="utf-8",
+    )
+    reg1 = DEMRegistry.from_yaml(cfg, base_dir=tmp_path)
+    assert reg1.default_range_m == pytest.approx(92_000.0)
+    assert reg1.gpu_terrain.radius_m == pytest.approx(92_000.0)
+    assert reg1.gpu_terrain.near_radius_m == pytest.approx(15_000.0)
+
+    # 3. Custom YAML: explicit gpu_terrain.radius_m overrides default_range_m for GPU mode
+    cfg.write_text(
+        """
+cache_dir: "cache"
+default_range_m: 92000.0
+gpu_terrain:
+  radius_m: 60000.0
+sources: []
+""",
+        encoding="utf-8",
+    )
+    reg2 = DEMRegistry.from_yaml(cfg, base_dir=tmp_path)
+    assert reg2.default_range_m == pytest.approx(92_000.0)
+    assert reg2.gpu_terrain.radius_m == pytest.approx(60_000.0)
+
+    # 4. SceneManager uses config default_range_m in render cmd & auto-reloads on config change
+    mgr = SceneManager(output_dir=tmp_path / "out", project_root=proj_root, dem_config=cfg, points_paths=[])
+    try:
+        assert mgr.get_dem_range_info() == {"default_range_m": 92000.0, "gpu_radius_m": 60000.0}
+        _, _, _, _, cmd = mgr._build_render_cmd({
+            "name": "cfg_test", "lat": 23.5, "lon": 121.0, "alt": 1000, "azimuth": 180,
+        })
+        idx = cmd.index("--max-dist")
+        assert float(cmd[idx + 1]) == pytest.approx(92_000.0)
+
+        # Modify config file mtime/content -> SceneManager reloads automatically
+        import os, time
+        cfg.write_text("cache_dir: cache\ndefault_range_m: 55000.0\nsources: []\n", encoding="utf-8")
+        st = cfg.stat()
+        os.utime(cfg, (st.st_atime + 2.0, st.st_mtime + 2.0))
+        assert mgr.get_dem_range_info() == {"default_range_m": 55000.0, "gpu_radius_m": 55000.0}
+    finally:
+        mgr.close()
+
+    # 5. GPU disk cache invalidates automatically when expected radius changes (e.g., 45km -> 75km)
+    cache_path = tmp_path / "old_45k.gpu_cache.npz"
+    np.savez_compressed(
+        cache_path,
+        version=np.array([GPU_CACHE_VERSION], dtype=np.int32),
+        height=np.zeros((4, 4), dtype=np.float32),
+        texture=np.zeros((4, 4, 3), dtype=np.uint8),
+        bounds=np.array([-45000.0, -45000.0, 45000.0, 45000.0, 0.0, 1000.0, 4, 4, 40.0, 40.0, 6371000.0]),
+    )
+    assert _load_cached_gpu_terrain("old_45k", cache_path, {}, expected_radius_m=45000.0) is not None
+    assert _load_cached_gpu_terrain("old_45k", cache_path, {}, expected_radius_m=75000.0) is None
+
+
+def test_extract_gpu_terrain_points():
+    """Verify triangulation point extraction into local ENU bounds for GPU mode."""
+    from dem_renderer.points import extract_gpu_terrain_points
+
+    pts = [
+        {"name": "玉山主峰", "grade": 1, "grade_label": "一等三角點", "lat": 23.4700, "lon": 120.9573, "elev": 3952.0},
+        {"name": "玉山北峰", "grade": 3, "grade_label": "三等三角點", "lat": 23.4875, "lon": 120.9594, "elev": 3858.0},
+        {"name": "七星山", "grade": 1, "grade_label": "一等三角點", "lat": 25.1707, "lon": 121.5535, "elev": 1120.0},
+    ]
+    res = extract_gpu_terrain_points(
+        pts, lat0=23.4875, lon0=120.9594,
+        x0=-75000.0, y0=-75000.0, x1=75000.0, y1=75000.0,
+    )
+    names = [p["name"] for p in res]
+    assert names == ["玉山主峰", "玉山北峰"]  # Sorted by grade, and Qixingshan (~196km away) excluded
+    assert abs(res[1]["e"]) < 10.0 and abs(res[1]["n"]) < 10.0
+    assert res[0]["n"] < -1500.0  # Yushan main peak is ~1.9km South of North peak
+    assert res[0]["elev"] == pytest.approx(3952.0)
+
+
+def test_gpu_texture_dimension_strictly_within_4096(tmp_path):
+    """Verify 75km GPU grid & texture dimensions never exceed WebGL2 4096 limit (no 4097 bug)."""
+    from dem_renderer.geo.enu import LocalENU
+    from dem_renderer.geo.grid_builder import _build_single_layer
+    from dem_renderer.gpu_terrain import GPU_CACHE_VERSION, _load_cached_gpu_terrain
+
+    class _DummyReg:
+        def sample_merged(self, dst_shape, dst_transform, dst_crs, bbox_wgs84, target_res_m):
+            return np.zeros(dst_shape, dtype=np.float32), np.ones(dst_shape, dtype=bool), ["dummy"]
+
+    class _DummyOrtho:
+        def sample_to_grid(self, dst_shape, dst_transform, dst_crs, bbox_wgs84, target_res_m):
+            return np.zeros((dst_shape[0], dst_shape[1], 3), dtype=np.uint8)
+
+    enu = LocalENU(23.5, 121.0)
+    r = 75240.0  # 75km snapped to 360m
+    g = _build_single_layer(
+        enu=enu, registry=_DummyReg(), e_min=-r, n_min=-r, e_max=r, n_max=r,
+        res_m=40.0, max_cells_per_axis=2400,
+        ortho_source=_DummyOrtho(), tex_res_m=22.5, max_tex_cells_per_axis=4096,
+    )
+    assert g.nx <= 2400 and g.ny <= 2400
+    assert g.rgb_texture is not None
+    assert g.rgb_texture.shape[0] <= 4096 and g.rgb_texture.shape[1] <= 4096
+    assert g.x0 + (g.nx - 1) * g.dx >= r - 1.0
+
+    # Stale 4097x4097 cache must be rejected automatically
+    bad_cache = tmp_path / "oversized.gpu_cache.npz"
+    np.savez(
+        bad_cache,
+        version=np.array([GPU_CACHE_VERSION], dtype=np.int32),
+        height=np.zeros((4, 4), dtype=np.float32),
+        texture=np.zeros((4097, 4, 3), dtype=np.uint8),
+        bounds=np.array([-75240.0, -75240.0, 75240.0, 75240.0, 0.0, 1000.0, 4, 4, 40.0, 40.0, 6371000.0]),
+    )
+    assert _load_cached_gpu_terrain("oversized", bad_cache, {}, expected_radius_m=75240.0) is None
+
+
+def test_gpu_dynamic_patch_streaming(tmp_path):
+    """Verify sliding foreground/near patch builders and /api/gpu/stream_patch + /api/gpu/patch endpoints."""
+    import json
+    from pathlib import Path
+    import threading
+    import urllib.request
+    from unittest.mock import patch
+    from dem_renderer.gpu_terrain import (
+        GPUTerrainPackage,
+        build_gpu_fg_patch,
+        build_gpu_near_patch,
+    )
+    from dem_renderer.scene_manager import SceneManager
+    from dem_renderer.viewer_server import make_manager_handler
+
+    class _DummyReg:
+        def sample_merged(self, dst_shape, dst_transform, dst_crs, bbox_wgs84, target_res_m):
+            return np.full(dst_shape, 1500.0, dtype=np.float32), np.ones(dst_shape, dtype=bool), ["dummy"]
+
+    class _DummyOrtho:
+        def sample_to_grid(self, dst_shape, dst_transform, dst_crs, bbox_wgs84, target_res_m):
+            return np.full((dst_shape[0], dst_shape[1], 3), 120, dtype=np.uint8)
+
+    pkg = GPUTerrainPackage(
+        scene_id="stream_test",
+        lat0=23.5, lon0=121.0, alt0=1000.0, cam_z_enu=1000.0,
+        x0=-30000.0, y0=-30000.0, x1=30000.0, y1=30000.0,
+        z_min=0.0, z_max=3000.0, nx=10, ny=10, dx=6000.0, dy=6000.0,
+        height_f32=np.full((10, 10), 1000.0, dtype=np.float32),
+        texture_rgb=np.full((10, 10, 3), 100, dtype=np.uint8),
+        r_eff=6371000.0,
+        camera_meta={"azimuth_deg": 180.0, "elevation_deg": 0.0, "hfov_deg": 65.0, "altitude_msl_m": 1500.0},
+        shading_meta={"haze_distance_m": 100000.0, "haze_density": 0.5, "haze_max_opacity": 0.85,
+                      "haze_color": [0.7, 0.8, 0.9], "sky_horizon": [0.7, 0.8, 0.9],
+                      "sky_zenith": [0.2, 0.4, 0.7], "sky_below": [0.6, 0.7, 0.8]},
+        near_bounds=(-12000.0, -12000.0, 12000.0, 12000.0),
+        near_height_f32=np.full((8, 8), 1100.0, dtype=np.float32),
+        near_texture_rgb=np.full((8, 8, 3), 140, dtype=np.uint8),
+        fg_bounds=(-3000.0, -3000.0, 3000.0, 3000.0),
+        fg_texture_rgb=np.full((8, 8, 3), 180, dtype=np.uint8),
+    )
+
+    # 1. Direct patch builders clamp inside far bounds and stay within 4096
+    fg_b, fg_tex = build_gpu_fg_patch(
+        pkg, center_e=50000.0, center_n=-4000.0, ortho_source=_DummyOrtho(),
+        fg_radius_m=3000.0, fg_tex_res_m=200.0,
+    )
+    assert fg_b is not None and fg_tex is not None
+    assert fg_b[2] <= pkg.x1 + 1.0 and fg_b[0] >= pkg.x0 - 1.0
+    assert fg_tex.shape[0] <= 4096 and fg_tex.shape[1] <= 4096
+
+    near_b, near_h, near_tex = build_gpu_near_patch(
+        pkg, center_e=6000.0, center_n=-6000.0, registry=_DummyReg(), ortho_source=_DummyOrtho(),
+        near_radius_m=12000.0, near_res_m=2000.0, near_tex_res_m=1000.0,
+    )
+    assert near_b[0] >= pkg.x0 - 1.0 and near_b[2] <= pkg.x1 + 1.0
+    assert near_h.dtype == np.float32 and near_tex is not None
+
+    # 2. HTTP endpoints: POST /api/gpu/stream_patch + GET /api/gpu/patch/<id>/<asset>
+    out_dir = tmp_path / "scenes"
+    out_dir.mkdir()
+    bundle = SceneBundle(
+        rgb=np.zeros((10, 10, 3), dtype=np.uint8),
+        hit=np.ones((10, 10), dtype=np.uint8),
+        lat=np.full((10, 10), 23.5, dtype=np.float32),
+        lon=np.full((10, 10), 121.0, dtype=np.float32),
+        elev=np.full((10, 10), 1000.0, dtype=np.float32),
+        distance=np.full((10, 10), 1000.0, dtype=np.float32),
+        az_deg=np.zeros((10, 10), dtype=np.float32),
+        el_deg=np.zeros((10, 10), dtype=np.float32),
+        metadata={"camera": {"lat": 23.5, "lon": 121.0, "altitude_msl_m": 1000.0,
+                             "azimuth_deg": 180.0, "elevation_deg": 0.0, "hfov_deg": 60.0,
+                             "vfov_deg": 35.0, "projection": "pinhole"},
+                  "render": {"sources_used": ["test"], "haze_distance_m": 80000.0, "haze_density": 0.5}},
+    )
+    save_scene(bundle, out_dir / "stream_test")
+    root = Path(__file__).resolve().parents[1]
+    mgr = SceneManager(output_dir=out_dir, project_root=root, points_paths=[])
+    mgr._gpu_cache["stream_test"] = pkg
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), make_manager_handler(mgr))
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+
+        with patch("dem_renderer.gpu_terrain.build_gpu_fg_patch", return_value=(fg_b, fg_tex)), \
+             patch("dem_renderer.gpu_terrain.build_gpu_near_patch", return_value=(near_b, near_h, near_tex)):
+            req = urllib.request.Request(
+                f"{base}/api/gpu/stream_patch",
+                data=json.dumps({
+                    "center_e": 6000.0,
+                    "center_n": -6000.0,
+                    "update_fg": True,
+                    "update_near": True,
+                    "origin_lat": 23.5,
+                    "origin_lon": 121.0,
+                }).encode(),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            res = json.loads(urllib.request.urlopen(req).read())
+            assert res["ok"] is True and res["stale"] is False
+            pid = res["patch_id"]
+            assert res["fg_bounds"]["x1"] == pytest.approx(fg_b[2])
+            assert res["near_bounds"]["nx"] == near_h.shape[1]
+
+            fg_jpg = urllib.request.urlopen(f"{base}/api/gpu/patch/{pid}/fg_texture.jpg").read()
+            assert fg_jpg[:3] == b"\xff\xd8\xff"
+            near_jpg = urllib.request.urlopen(f"{base}/api/gpu/patch/{pid}/near_texture.jpg").read()
+            assert near_jpg[:3] == b"\xff\xd8\xff"
+            near_bin = urllib.request.urlopen(f"{base}/api/gpu/patch/{pid}/near_height.bin").read()
+            assert len(near_bin) == near_h.size * 4
+
+            # Stale origin check returns stale=True safely
+            stale_req = urllib.request.Request(
+                f"{base}/api/gpu/stream_patch",
+                data=json.dumps({
+                    "center_e": 1000.0, "center_n": 1000.0,
+                    "update_fg": True, "update_near": False,
+                    "origin_lat": 24.9, "origin_lon": 121.9,
+                }).encode(),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            stale_res = json.loads(urllib.request.urlopen(stale_req).read())
+            assert stale_res["ok"] is True and stale_res["stale"] is True
+    finally:
+        mgr.close()
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_gpu_standalone_recenter_without_active_scene(tmp_path):
+    """Verify GPU 3D mode can start standalone via /api/gpu/recenter when no CPU scene exists."""
+    from pathlib import Path
+    from unittest.mock import patch
+    from dem_renderer.gpu_terrain import GPUTerrainPackage
+    from dem_renderer.scene_manager import SceneManager
+    from dem_renderer.viewer_server import make_manager_handler
+
+    out_dir = tmp_path / "empty_scenes"
+    out_dir.mkdir()
+    h_arr = np.full((10, 10), 800.0, dtype=np.float32)
+    t_arr = np.full((10, 10, 3), 120, dtype=np.uint8)
+    pkg = GPUTerrainPackage(
+        scene_id="_standalone_lat25.0338_lon121.5645_r50000",
+        lat0=25.0338, lon0=121.5645, alt0=850.0, cam_z_enu=850.0,
+        x0=-50000.0, y0=-50000.0, x1=50000.0, y1=50000.0, z_min=0.0, z_max=1500.0,
+        nx=10, ny=10, dx=10000.0, dy=10000.0, height_f32=h_arr, texture_rgb=t_arr,
+        r_eff=6371000.0,
+        camera_meta={"lat": 25.0338, "lon": 121.5645, "altitude_msl_m": 850.0},
+        shading_meta={"haze_distance_m": 110000.0, "haze_density": 0.5},
+        near_bounds=(-4000.0, -4000.0, 4000.0, 4000.0),
+        near_height_f32=h_arr,
+        near_texture_rgb=t_arr,
+    )
+
+    root = Path(__file__).resolve().parents[1]
+    mgr = SceneManager(output_dir=out_dir, project_root=root, points_paths=[])
+    assert mgr.get_active() is None
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), make_manager_handler(mgr))
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+        with patch("dem_renderer.gpu_terrain.build_gpu_terrain", return_value=pkg) as mock_build:
+            req = urllib.request.Request(
+                f"{base}/api/gpu/recenter",
+                data=json.dumps({
+                    "lat": 25.0338,
+                    "lon": 121.5645,
+                    "alt": 50.0,
+                    "alt_mode": "agl",
+                    "radius_m": 50000.0,
+                    "haze_density": 0.25,
+                }).encode(),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            res = json.loads(urllib.request.urlopen(req).read())
+            assert res["cam_z_enu"] == pytest.approx(850.0)
+            assert res["shading"]["haze_density"] == pytest.approx(0.25)
+            assert mock_build.call_args.kwargs["radius_m"] == pytest.approx(50000.0)
+
+        # Subsequent GET /api/gpu/* requests must succeed even with no active CPU scene
+        meta = json.loads(urllib.request.urlopen(f"{base}/api/gpu/metadata").read())
+        assert meta["shading"]["haze_density"] == pytest.approx(0.25)
+        h_bin = urllib.request.urlopen(f"{base}/api/gpu/height.bin").read()
+        assert len(h_bin) == 10 * 10 * 4
+        tex_jpg = urllib.request.urlopen(f"{base}/api/gpu/texture.jpg").read()
+        assert tex_jpg[:3] == b"\xff\xd8\xff"
+    finally:
+        mgr.close()
+        srv.shutdown()
+        srv.server_close()
+
+
+
+
 
 
 
