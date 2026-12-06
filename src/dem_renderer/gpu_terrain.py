@@ -526,8 +526,9 @@ def build_gpu_near_patch(
     near_radius_m: Optional[float] = None,
     near_res_m: Optional[float] = None,
     near_tex_res_m: Optional[float] = None,
+    include_ortho: bool = True,
 ) -> Tuple[Tuple[float, float, float, float], np.ndarray, Optional[np.ndarray]]:
-    """Build a sliding near-field DEM + high-res orthophoto patch in the existing package's ENU frame."""
+    """Build a sliding near-field DEM (+ optional high-res orthophoto) patch in the existing ENU frame."""
     gpu_cfg = getattr(registry, "gpu_terrain", None) or GPUTerrainConfig(radius_m=DEFAULT_DEM_RANGE_M)
     far_half = 0.5 * min(pkg.x1 - pkg.x0, pkg.y1 - pkg.y0)
     raw_near_r = float(near_radius_m if near_radius_m is not None else gpu_cfg.near_radius_m)
@@ -542,7 +543,7 @@ def build_gpu_near_patch(
 
     nx0, ny0, nx1, ny1 = cx - r_near, cy - r_near, cx + r_near, cy + r_near
     enu = LocalENU(pkg.lat0, pkg.lon0, refraction_k=pkg.refraction_k)
-    src = ortho_source or OrthophotoSource.default()
+    src = (ortho_source or OrthophotoSource.default()) if include_ortho else None
     grid_near = _build_single_layer(
         enu=enu,
         registry=registry,
@@ -552,7 +553,7 @@ def build_gpu_near_patch(
         n_max=ny1,
         res_m=eff_near_res,
         ortho_source=src,
-        tex_res_m=eff_near_tex_res,
+        tex_res_m=eff_near_tex_res if include_ortho else None,
         max_tex_cells_per_axis=4096,
     )
     near_bounds = (

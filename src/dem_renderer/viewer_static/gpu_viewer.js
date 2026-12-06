@@ -37,6 +37,8 @@ class GPUViewer {
     this.orthoTex = null;
     this.nearOrthoTex = null;
     this.fgOrthoTex = null;
+    this.vt = null;
+    this.tileSource = "esri";
     this.anisoExt = null;
     this.maxTexSize = this.gl.getParameter(this.gl.MAX_TEXTURE_SIZE) || 4096;
     this.qualityMode = "auto";
@@ -109,6 +111,8 @@ class GPUViewer {
     const fsSource = `#version 300 es
     precision highp float;
     precision highp sampler2D;
+    precision highp sampler2DArray;
+    precision highp usampler2DArray;
 
     in vec2 v_uv;
     out vec4 fragColor;
@@ -149,6 +153,13 @@ class GPUViewer {
     uniform sampler2D u_orthoMap;
     uniform sampler2D u_nearOrthoMap;
     uniform sampler2D u_fgOrthoMap;
+
+    uniform int u_vt_enabled;
+    uniform vec2 u_vt_origin_rad;
+    uniform vec2 u_vt_inv_radii;
+    uniform ivec2 u_vt_pt_origin[6];
+    uniform sampler2DArray u_vtAtlas;
+    uniform usampler2DArray u_vtPageTable;
 
     bool intersectBox2D(vec2 ro, vec2 rd, vec2 bMin, vec2 bMax, out float tEnter, out float tExit) {
       vec2 safeD = vec2(abs(rd.x) < 1e-5 ? (rd.x < 0.0 ? -1e-5 : 1e-5) : rd.x,
@@ -208,7 +219,52 @@ class GPUViewer {
       return textureGrad(tex, orthoUV, dUVdx * scale, dUVdy * scale).rgb;
     }
 
-    vec3 sampleOrthoAt(vec2 pxy, vec2 dPdx, vec2 dPdy) {
+    bool sampleVirtualOrtho(vec2 pxy, float tHit, vec2 dPdx, vec2 dPdy, out vec3 vtCol) {
+      if (u_vt_enabled == 0) return false;
+      const float PI = 3.14159265358979323846;
+      const float INV_2PI = 0.15915494309189533577;
+      float lat = clamp(u_vt_origin_rad.x + pxy.y * u_vt_inv_radii.x, -1.4844, 1.4844);
+      float cosLat = max(0.05, cos(lat));
+      float lon = u_vt_origin_rad.y + (pxy.x * u_vt_inv_radii.y) / cosLat;
+
+      float mercX = (lon + PI) * INV_2PI;
+      float mercY = 0.5 - log(tan(0.7853981633974483 + 0.5 * lat)) * INV_2PI;
+
+      float dMx_dE = (u_vt_inv_radii.y / cosLat) * INV_2PI;
+      float dMy_dN = -(u_vt_inv_radii.x / cosLat) * INV_2PI;
+      vec2 dMdx = vec2(dPdx.x * dMx_dE, dPdx.y * dMy_dN);
+      vec2 dMdy = vec2(dPdy.x * dMx_dE, dPdy.y * dMy_dN);
+
+      // Select zoom level from isotropic distance footprint (matching tile_manager.js),
+      // never from grazing-stretched max(dMdx, dMdy) — prevents coarse/different-season tile streaks on steep ridges.
+      float isoMeters = max(0.8, tHit * u_pixel_scale);
+      float isoFootprint = isoMeters * 0.9 * dMx_dE * 256.0;
+      int desiredZ = clamp(int(round(-log2(max(isoFootprint, 1e-9)))), 11, 16);
+
+      for (int z = 16; z >= 11; z--) {
+        if (z > desiredZ) continue;
+        int zi = z - 11;
+        float scale = exp2(float(z));
+        vec2 tf = vec2(mercX, mercY) * scale;
+        ivec2 ti = ivec2(floor(tf));
+        ivec2 rel = ti - u_vt_pt_origin[zi];
+        if (rel.x >= 0 && rel.y >= 0 && rel.x < 512 && rel.y < 512) {
+          uint slot = texelFetch(u_vtPageTable, ivec3(rel.x, rel.y, zi), 0).r;
+          if (slot != 65535u) {
+            vec2 localUV = clamp(tf - vec2(ti), 0.5 / 256.0, 255.5 / 256.0);
+            vtCol = textureGrad(u_vtAtlas, vec3(localUV, float(slot)), dMdx * scale, dMdy * scale).rgb;
+            return true;
+          }
+        }
+      }
+      return false;
+    }
+
+    vec3 sampleOrthoAt(vec2 pxy, float tHit, vec2 dPdx, vec2 dPdy) {
+      vec3 vtCol;
+      if (sampleVirtualOrtho(pxy, tHit, dPdx, dPdy, vtCol)) {
+        return vtCol;
+      }
       vec2 farSpan = u_bounds.zw - u_bounds.xy;
       vec2 farUV = (pxy - u_bounds.xy) / farSpan;
       vec3 col = sampleOrthoTexGrad(u_orthoMap, farUV, dPdx / farSpan, dPdy / farSpan);
@@ -234,7 +290,7 @@ class GPUViewer {
     }
 
     vec3 shadeTerrain(vec3 pHit, float tHit, vec3 skyCol, vec2 dPdx, vec2 dPdy) {
-      vec3 orthoColor = sampleOrthoAt(pHit.xy, dPdx, dPdy);
+      vec3 orthoColor = sampleOrthoAt(pHit.xy, tHit, dPdx, dPdy);
       if (u_haze_distance > 0.0 && u_haze_density > 0.0) {
         float haze = 1.0 - exp(-(tHit * u_haze_density) / u_haze_distance);
         haze = clamp(haze, 0.0, u_haze_max_opacity);
@@ -564,6 +620,19 @@ class GPUViewer {
       gl.getExtension("EXT_texture_filter_anisotropic") ||
       gl.getExtension("MOZ_EXT_texture_filter_anisotropic") ||
       gl.getExtension("WEBKIT_EXT_texture_filter_anisotropic");
+    if (!this.vt && typeof window !== "undefined" && typeof window.OrthoVirtualTexture === "function") {
+      this.vt = new window.OrthoVirtualTexture(gl, this.anisoExt, { source: this.tileSource });
+      let lastHudT = 0;
+      this.vt._onTileUploaded = () => {
+        if (!this.isRunning) return;
+        this.requestRender(false);
+        const now = performance.now();
+        if (now - lastHudT > 220) {
+          lastHudT = now;
+          this.updateHUD();
+        }
+      };
+    }
     this._glExtReady = true;
   }
 
@@ -680,6 +749,7 @@ class GPUViewer {
       im.src = url;
     });
 
+    const useVt = Boolean(this.vt && this.vt.ready);
     const tasks = [
       fetch(`/api/gpu/height.bin?_t=${ts}`).then((r) => {
         if (!r.ok) throw new Error(`載入高程資料失敗: HTTP ${r.status}`);
@@ -689,10 +759,10 @@ class GPUViewer {
       meta.near_bounds && meta.near_bounds.nx
         ? fetch(`/api/gpu/near_height.bin?_t=${ts}`).then((r) => (r.ok ? r.arrayBuffer() : null)).catch(() => null)
         : Promise.resolve(null),
-      meta.near_bounds && meta.near_bounds.tex_nx
+      !useVt && meta.near_bounds && meta.near_bounds.tex_nx
         ? loadImage(`/api/gpu/near_texture.jpg?_t=${ts}`).catch(() => null)
         : Promise.resolve(null),
-      meta.fg_bounds && meta.fg_bounds.tex_nx
+      !useVt && meta.fg_bounds && meta.fg_bounds.tex_nx
         ? loadImage(`/api/gpu/fg_texture.jpg?_t=${ts}`).catch(() => null)
         : Promise.resolve(null),
     ];
@@ -733,6 +803,12 @@ class GPUViewer {
       this.camPos[0] = newCamPos[0];
       this.camPos[1] = newCamPos[1];
       this.camPos[2] = newCamPos[2];
+    }
+    if (this.vt && this.vt.ready && meta.enu_origin) {
+      this.vt.setOrigin(meta.enu_origin.lat, meta.enu_origin.lon);
+      if (this.autoStreamEnabled) {
+        this.vt.update(this, performance.now(), true);
+      }
     }
     this._lastOverlayKey = "";
     this.frameCount = 0;
@@ -875,6 +951,9 @@ class GPUViewer {
       this.needsRender = true;
     }
 
+    if (this.autoStreamEnabled && this.vt && this.vt.ready && !this.isLoadingTerrain && this.meta) {
+      this.vt.update(this, now, false);
+    }
     this.maybeStreamNearPatches(now);
 
     const wasDirty = this.needsRender;
@@ -992,10 +1071,11 @@ class GPUViewer {
     const targets = this.computePatchTargets();
     if (!targets) return;
 
+    const useVt = Boolean(this.vt && this.vt.ready);
     let needFg = false;
     let urgentFg = false;
     const fb = this.meta.fg_bounds;
-    if (fb) {
+    if (!useVt && fb) {
       const fgCx = 0.5 * (fb.x0 + fb.x1);
       const fgCy = 0.5 * (fb.y0 + fb.y1);
       const distFg = Math.hypot(targets.fgTarget[0] - fgCx, targets.fgTarget[1] - fgCy);
@@ -1041,16 +1121,20 @@ class GPUViewer {
       );
     };
 
+    const useVt = Boolean(this.vt && this.vt.ready);
     this.isStreamingPatch = true;
-    this.streamStatusText = updateNear ? "🛰️ 背景更新近景 DEM/航照..." : "🛰️ 背景更新前景航照...";
+    this.streamStatusText = useVt
+      ? "⛰️ 背景更新近景 20m DEM..."
+      : (updateNear ? "🛰️ 背景更新近景 DEM/航照..." : "🛰️ 背景更新前景航照...");
     this.updateHUD();
 
     try {
       const reqBody = {
         center_e: centerE,
         center_n: centerN,
-        update_fg: updateFg,
+        update_fg: useVt ? false : updateFg,
         update_near: updateNear,
+        skip_near_ortho: useVt,
         origin_lat: originBefore ? originBefore.lat : null,
         origin_lon: originBefore ? originBefore.lon : null,
       };
@@ -1244,6 +1328,14 @@ class GPUViewer {
     gl.bindTexture(gl.TEXTURE_2D, this.fgOrthoTex || this.orthoTex);
     gl.uniform1i(gl.getUniformLocation(this.program, "u_fgOrthoMap"), 4);
 
+    if (this.vt && this.vt.ready) {
+      this.vt.bindUniforms(this.program, 5, 6);
+    } else {
+      gl.uniform1i(gl.getUniformLocation(this.program, "u_vt_enabled"), 0);
+      gl.uniform1i(gl.getUniformLocation(this.program, "u_vtAtlas"), 5);
+      gl.uniform1i(gl.getUniformLocation(this.program, "u_vtPageTable"), 6);
+    }
+
     gl.bindVertexArray(this.quadVao);
     gl.drawArrays(gl.TRIANGLES, 0, 6);
   }
@@ -1255,15 +1347,21 @@ class GPUViewer {
       return;
     }
     const activeEl = typeof document !== "undefined" ? document.activeElement : null;
-    if (activeEl && activeEl.id === "gpuQualitySel") return;
+    if (activeEl && (activeEl.id === "gpuQualitySel" || activeEl.id === "gpuTileSrcSel")) return;
 
     const radiusKm = this.getRadiusKm();
     const q = this.qualityMode;
+    const ts = this.tileSource || "esri";
     const farHalfM = this.meta?.bounds ? 0.5 * (this.meta.bounds.x1 - this.meta.bounds.x0) : 75000;
     const distFromOrigin = Math.hypot(this.camPos[0], this.camPos[1]);
     const nearFarEdge = distFromOrigin > farHalfM * 0.55;
     const recenterBg = this.isLoadingTerrain ? "#475569" : (nearFarEdge ? "#d97706" : "#0d9488");
     const recenterBorder = this.isLoadingTerrain ? "#64748b" : (nearFarEdge ? "#fbbf24" : "#2dd4bf");
+    const vtStats = this.vt && this.vt.ready ? this.vt.getStats() : null;
+    const vtPending = vtStats ? (vtStats.inflight + vtStats.queued) : 0;
+    const vtBadge = vtStats
+      ? `<span style="color:${vtPending > 0 ? "#7dd3fc" : "#94a3b8"};font-size:11px;padding:1px 5px;background:rgba(15,23,42,0.75);border:1px solid ${vtPending > 0 ? "#0284c7" : "#334155"};border-radius:4px;" title="GPU 多圖磚虛擬貼圖 LRU 顯存池（已駐留圖磚 / 槽位上限）">🗺️ ${vtStats.loaded}/${vtStats.capacity}${vtPending > 0 ? ` (+${vtPending})` : ""}</span>`
+      : "";
     const busyBadge = this.loadingBanner
       ? `<span style="color:#fbbf24;font-weight:700;padding:1px 6px;background:rgba(120,53,15,0.55);border:1px solid #f59e0b;border-radius:4px;">${this.loadingBanner}</span>`
       : (this.streamStatusText
@@ -1281,8 +1379,15 @@ class GPUViewer {
         <option value="high"${q === "high" ? " selected" : ""}>畫質: 高</option>
         <option value="perf"${q === "perf" ? " selected" : ""}>畫質: 效能</option>
       </select>
-      <button id="btnGpuAutoStream" style="padding:2px 6px;font-size:11px;background:${this.autoStreamEnabled ? "#1e3a5f" : "#1e293b"};color:${this.autoStreamEnabled ? "#7dd3fc" : "#94a3b8"};border:1px solid ${this.autoStreamEnabled ? "#38bdf8" : "#475569"};border-radius:4px;cursor:pointer;font-weight:600;" title="飛行途中自動在背景滑動更新前方高解析航照與 20m 近景 DEM">🛰️ 自動圖磚: ${this.autoStreamEnabled ? "開" : "關"}</button>
+      <select id="gpuTileSrcSel" style="padding:1px 4px;font-size:11px;background:#0f172a;color:#e2e8f0;border:1px solid #475569;border-radius:4px;cursor:pointer;" title="即時切換 GPU 3D 航照圖磚來源">
+        <option value="esri"${ts === "esri" ? " selected" : ""}>圖資: Esri 衛星</option>
+        <option value="auto"${ts === "auto" ? " selected" : ""}>圖資: 自動 (台NLSC/全球Esri)</option>
+        <option value="nlsc"${ts === "nlsc" ? " selected" : ""}>圖資: 台灣 NLSC</option>
+        <option value="gsi"${ts === "gsi" ? " selected" : ""}>圖資: 日本 GSI</option>
+      </select>
+      <button id="btnGpuAutoStream" style="padding:2px 6px;font-size:11px;background:${this.autoStreamEnabled ? "#1e3a5f" : "#1e293b"};color:${this.autoStreamEnabled ? "#7dd3fc" : "#94a3b8"};border:1px solid ${this.autoStreamEnabled ? "#38bdf8" : "#475569"};border-radius:4px;cursor:pointer;font-weight:600;" title="飛行途中自動在背景串流高解析多層航照圖磚與 20m 近景 DEM">🛰️ 自動圖磚: ${this.autoStreamEnabled ? "開" : "關"}</button>
       <button id="btnGpuRecenter" ${this.isLoadingTerrain ? "disabled" : ""} style="padding:2px 8px;font-size:11px;background:${recenterBg};color:#fff;border:1px solid ${recenterBorder};border-radius:4px;cursor:${this.isLoadingTerrain ? "wait" : "pointer"};font-weight:700;" title="${nearFarEdge ? `已飛行距原點 ${(distFromOrigin / 1000).toFixed(1)} km，建議置中更新完整 ±${radiusKm}km 遠景地形` : `以目前相機飛行位置為新中心，重新下載周圍 ±${radiusKm}km DEM 與高解析貼圖`}">📍 置中更新</button>
+      ${vtBadge}
       ${busyBadge}
     `;
 
@@ -1298,12 +1403,33 @@ class GPUViewer {
       };
     }
 
+    const srcSel = document.getElementById("gpuTileSrcSel");
+    if (srcSel) {
+      srcSel.onmousedown = (e) => e.stopPropagation();
+      srcSel.onchange = (e) => {
+        e.stopPropagation();
+        this.tileSource = srcSel.value || "esri";
+        srcSel.blur();
+        if (this.vt && this.vt.ready) {
+          this.vt.setSource(this.tileSource);
+          if (this.autoStreamEnabled) {
+            this.vt.update(this, performance.now(), true);
+          }
+        }
+        this.requestRender(true);
+        this.updateHUD();
+      };
+    }
+
     const btnAutoStream = document.getElementById("btnGpuAutoStream");
     if (btnAutoStream) {
       btnAutoStream.onclick = (e) => {
         e.stopPropagation();
         this.autoStreamEnabled = !this.autoStreamEnabled;
         this._lastStreamCheckTime = 0;
+        if (this.autoStreamEnabled && this.vt && this.vt.ready) {
+          this.vt.update(this, performance.now(), true);
+        }
         this.updateHUD();
       };
     }

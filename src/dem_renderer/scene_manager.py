@@ -208,6 +208,8 @@ class SceneManager:
         else:
             self.raw_points = []
         self.water_lookup = WaterNameLookup.default()
+        from dem_renderer.imagery import OrthophotoSource
+        self.ortho_source = OrthophotoSource.default()
         self._registry: Optional[DEMRegistry] = None
         self._registry_mtime: Optional[float] = None
         self._gpu_cache: Dict[str, Any] = {}
@@ -366,6 +368,7 @@ class SceneManager:
         fg_center_n: Optional[float] = None,
         near_center_e: Optional[float] = None,
         near_center_n: Optional[float] = None,
+        skip_near_ortho: bool = False,
     ) -> Dict[str, Any]:
         """Build sliding foreground/near clipmap patches around (center_e, center_n) in current ENU."""
         with self._lock:
@@ -402,6 +405,7 @@ class SceneManager:
                 center_e=fg_e,
                 center_n=fg_n,
                 registry=reg,
+                ortho_source=self.ortho_source,
             )
             if fg_bounds_res is not None and fg_tex_res is not None:
                 payload["fg_texture.jpg"] = _encode_north_up_jpeg(fg_tex_res, quality=92)
@@ -414,6 +418,8 @@ class SceneManager:
                 center_e=near_e,
                 center_n=near_n,
                 registry=reg,
+                ortho_source=self.ortho_source,
+                include_ortho=not skip_near_ortho,
             )
             payload["near_height.bin"] = np.ascontiguousarray(near_h_res, dtype=np.float32).tobytes()
             if near_tex_res is not None:

@@ -26,6 +26,7 @@ DEFAULT_CACHE_DIR = Path(__file__).resolve().parents[2] / "data" / "cache" / "im
 
 # NLSC WMTS uses {z}/{y}/{x} where y=TileRow (lat), x=TileCol (lon)
 NLSC_PHOTO2_URL = "https://wmts.nlsc.gov.tw/wmts/PHOTO2/default/GoogleMapsCompatible/{z}/{y}/{x}"
+GSI_SEAMLESSPHOTO_URL = "https://cyberjapandata.gsi.go.jp/xyz/seamlessphoto/{z}/{x}/{y}.jpg"
 ESRI_IMAGERY_URL = "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}"
 
 
@@ -36,6 +37,13 @@ def lonlat_to_tile(lon: float, lat: float, z: int) -> Tuple[int, int]:
     lat_r = math.radians(lat_c)
     ty = int(math.floor((1.0 - math.asinh(math.tan(lat_r)) / math.pi) / 2.0 * n))
     return max(0, min(n - 1, tx)), max(0, min(n - 1, ty))
+
+
+def tile_center_lonlat(z: int, x: int, y: int) -> Tuple[float, float]:
+    n = 1 << z
+    lon = (x + 0.5) / n * 360.0 - 180.0
+    lat = math.degrees(math.atan(math.sinh(math.pi * (1.0 - 2.0 * (y + 0.5) / n))))
+    return lon, lat
 
 
 class OrthophotoSource:
@@ -63,14 +71,47 @@ class OrthophotoSource:
         self.timeout = timeout
         self.max_workers = max_workers
         self._tls = threading.local()
+        self._inflight_lock = threading.Lock()
+        self._inflight: dict[Tuple[str, int, int, int], threading.Event] = {}
+        self._regional_routing = (url_template == NLSC_PHOTO2_URL)
 
     def _session(self) -> requests.Session:
         sess = getattr(self._tls, "session", None)
         if sess is None:
             sess = requests.Session()
             sess.headers.update(HTTP_HEADERS)
+            adapter = requests.adapters.HTTPAdapter(pool_connections=24, pool_maxsize=24)
+            sess.mount("https://", adapter)
+            sess.mount("http://", adapter)
             self._tls.session = sess
         return sess
+
+    def _resolve_tile_source(
+        self, z: int, x: int, y: int, provider: str = "auto"
+    ) -> Tuple[Path, Optional[str], Optional[str]]:
+        """Choose primary/fallback URL and cache path for tile (z, x, y) and provider."""
+        prov = str(provider or "auto").strip().lower()
+        if not self._regional_routing and prov == "auto":
+            return self.cache_dir / str(z) / str(x) / f"{y}.jpg", self.url_template, self.fallback_template
+        if prov == "esri":
+            fb = self.fallback_template or ESRI_IMAGERY_URL
+            return self.cache_dir.parent / "esri_world" / str(z) / str(x) / f"{y}.jpg", fb, None
+        if prov == "gsi":
+            jp_cache = self.cache_dir.parent / "gsi_seamlessphoto" / str(z) / str(x) / f"{y}.jpg"
+            if 2 <= z <= 18:
+                return jp_cache, GSI_SEAMLESSPHOTO_URL, self.fallback_template or ESRI_IMAGERY_URL
+            return self.cache_dir.parent / "esri_world" / str(z) / str(x) / f"{y}.jpg", self.fallback_template or ESRI_IMAGERY_URL, None
+        if prov == "nlsc":
+            return self.cache_dir / str(z) / str(x) / f"{y}.jpg", NLSC_PHOTO2_URL, self.fallback_template or ESRI_IMAGERY_URL
+
+        # "auto": Taiwan -> NLSC PHOTO2 (Esri fallback); Japan & global -> Esri World Imagery
+        lon, lat = tile_center_lonlat(z, x, y)
+        if 21.4 <= lat <= 26.5 and 118.0 <= lon <= 122.5:
+            return self.cache_dir / str(z) / str(x) / f"{y}.jpg", NLSC_PHOTO2_URL, self.fallback_template
+        if self.fallback_template:
+            glb_cache = self.cache_dir.parent / "esri_world" / str(z) / str(x) / f"{y}.jpg"
+            return glb_cache, self.fallback_template, None
+        return self.cache_dir / str(z) / str(x) / f"{y}.jpg", self.url_template, None
 
     @classmethod
     def default(cls) -> "OrthophotoSource":
@@ -91,53 +132,110 @@ class OrthophotoSource:
         x1, y1 = lonlat_to_tile(bbox.max_lon, bbox.min_lat, z)
         return z, x0, y0, x1, y1
 
-    def _fetch_single_tile(self, z: int, x: int, y: int) -> Optional[np.ndarray]:
-        tile_file = self.cache_dir / str(z) / str(x) / f"{y}.jpg"
+    def _validate_and_normalize_jpeg(self, raw: bytes) -> Optional[bytes]:
+        try:
+            with Image.open(io.BytesIO(raw)) as img:
+                if img.size != (256, 256):
+                    img = img.convert("RGB").resize((256, 256), Image.Resampling.BILINEAR)
+                    buf = io.BytesIO()
+                    img.save(buf, format="JPEG", quality=88)
+                    return buf.getvalue()
+                if img.format == "JPEG" and img.mode == "RGB":
+                    return raw
+                buf = io.BytesIO()
+                img.convert("RGB").save(buf, format="JPEG", quality=88)
+                return buf.getvalue()
+        except Exception:
+            return None
+
+    def fetch_tile_jpeg_bytes(self, z: int, x: int, y: int, provider: str = "auto") -> Optional[bytes]:
+        """Fetch raw 256x256 JPEG bytes for tile (z, x, y) with disk cache & single-flight dedup."""
+        prov = str(provider or "auto").strip().lower()
+        tile_file, primary_tpl, fallback_tpl = self._resolve_tile_source(z, x, y, provider=prov)
         if tile_file.exists():
             try:
-                with Image.open(tile_file) as img:
-                    rgb = img.convert("RGB")
-                    return np.asarray(rgb, dtype=np.uint8)
-            except Exception:
-                tile_file.unlink(missing_ok=True)
-
-        # Primary request (NLSC WMTS) with connection reuse and 1 retry on transient error
-        url = self.url_template.format(z=z, x=x, y=y)
-        sess = self._session()
-        primary_transient_err = False
-        for attempt in range(2):
-            try:
-                r = sess.get(url, timeout=self.timeout)
-                if r.status_code == 200 and len(r.content) > 2000:
-                    raw = r.content
-                    with Image.open(io.BytesIO(raw)) as img:
-                        arr = np.asarray(img.convert("RGB"), dtype=np.uint8)
-                    tile_file.parent.mkdir(parents=True, exist_ok=True)
-                    tile_file.write_bytes(raw)
-                    return arr
-                if r.status_code >= 500 or r.status_code == 429:
-                    primary_transient_err = True
-                    continue
-                break
-            except Exception:
-                primary_transient_err = True
-
-        # Fallback request (ESRI World Imagery); avoid poisoning primary cache on transient NLSC timeouts
-        if self.fallback_template:
-            try:
-                url_fb = self.fallback_template.format(z=z, x=x, y=y)
-                r_fb = sess.get(url_fb, timeout=self.timeout)
-                if r_fb.status_code == 200 and len(r_fb.content) > 1000:
-                    raw = r_fb.content
-                    with Image.open(io.BytesIO(raw)) as img:
-                        arr = np.asarray(img.convert("RGB"), dtype=np.uint8)
-                    if not primary_transient_err:
-                        tile_file.parent.mkdir(parents=True, exist_ok=True)
-                        tile_file.write_bytes(raw)
-                    return arr
+                raw = tile_file.read_bytes()
+                if len(raw) > 512:
+                    return raw
             except Exception:
                 pass
-        return None
+
+        key = (prov, z, x, y)
+        is_owner = False
+        with self._inflight_lock:
+            ev = self._inflight.get(key)
+            if ev is None:
+                ev = threading.Event()
+                self._inflight[key] = ev
+                is_owner = True
+
+        if not is_owner:
+            ev.wait(timeout=self.timeout + 2.0)
+            if tile_file.exists():
+                try:
+                    raw = tile_file.read_bytes()
+                    if len(raw) > 512:
+                        return raw
+                except Exception:
+                    pass
+            return None
+
+        try:
+            sess = self._session()
+            primary_transient_err = False
+            if primary_tpl:
+                url = primary_tpl.format(z=z, x=x, y=y)
+                min_bytes = 2000 if primary_tpl == NLSC_PHOTO2_URL else 800
+                for attempt in range(2):
+                    try:
+                        r = sess.get(url, timeout=self.timeout)
+                        if r.status_code == 200 and len(r.content) > min_bytes:
+                            norm = self._validate_and_normalize_jpeg(r.content)
+                            if norm is not None:
+                                tile_file.parent.mkdir(parents=True, exist_ok=True)
+                                tmp = tile_file.with_name(f"{tile_file.name}.{threading.get_ident()}.tmp")
+                                tmp.write_bytes(norm)
+                                tmp.replace(tile_file)
+                                return norm
+                        if r.status_code >= 500 or r.status_code == 429:
+                            primary_transient_err = True
+                            continue
+                        break
+                    except Exception:
+                        primary_transient_err = True
+
+            if fallback_tpl:
+                try:
+                    url_fb = fallback_tpl.format(z=z, x=x, y=y)
+                    r_fb = sess.get(url_fb, timeout=self.timeout)
+                    if r_fb.status_code == 200 and len(r_fb.content) > 800:
+                        norm = self._validate_and_normalize_jpeg(r_fb.content)
+                        if norm is not None:
+                            if not primary_transient_err:
+                                tile_file.parent.mkdir(parents=True, exist_ok=True)
+                                tmp = tile_file.with_name(f"{tile_file.name}.{threading.get_ident()}.tmp")
+                                tmp.write_bytes(norm)
+                                tmp.replace(tile_file)
+                            return norm
+                except Exception:
+                    pass
+            return None
+        finally:
+            with self._inflight_lock:
+                self._inflight.pop(key, None)
+            ev.set()
+
+    def _fetch_single_tile(self, z: int, x: int, y: int) -> Optional[np.ndarray]:
+        raw = self.fetch_tile_jpeg_bytes(z, x, y)
+        if raw is None:
+            return None
+        try:
+            with Image.open(io.BytesIO(raw)) as img:
+                return np.asarray(img.convert("RGB"), dtype=np.uint8)
+        except Exception:
+            tile_file, _, _ = self._resolve_tile_source(z, x, y)
+            tile_file.unlink(missing_ok=True)
+            return None
 
     def sample_to_grid(
         self,

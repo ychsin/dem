@@ -90,7 +90,9 @@ def make_manager_handler(
                 self.send_response(code)
                 self.send_header("Content-Type", content_type)
                 self.send_header("Content-Length", str(len(body)))
-                self.send_header("Cache-Control", "no-store")
+                has_custom_cc = bool(extra_headers and any(k.lower() == "cache-control" for k in extra_headers))
+                if not has_custom_cc:
+                    self.send_header("Cache-Control", "no-store")
                 if use_gzip:
                     self.send_header("Content-Encoding", "gzip")
                 if extra_headers:
@@ -143,6 +145,37 @@ def make_manager_handler(
                 if gpu_js_path.exists():
                     return self._send(HTTPStatus.OK, "application/javascript; charset=utf-8", gpu_js_path.read_bytes())
                 return self._send(HTTPStatus.NOT_FOUND, "text/plain", b"gpu_viewer.js not found")
+            if path == "/tile_manager.js":
+                tm_js_path = STATIC_DIR / "tile_manager.js"
+                if tm_js_path.exists():
+                    return self._send(HTTPStatus.OK, "application/javascript; charset=utf-8", tm_js_path.read_bytes())
+                return self._send(HTTPStatus.NOT_FOUND, "text/plain", b"tile_manager.js not found")
+            if path.startswith("/api/tile/ortho/"):
+                parts = path.split("/")
+                if len(parts) == 7 and parts[6].endswith(".jpg"):
+                    try:
+                        tz = int(parts[4])
+                        tx = int(parts[5])
+                        ty = int(parts[6][:-4])
+                    except ValueError:
+                        return self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid tile coordinates"})
+                    n_tiles = 1 << tz if 1 <= tz <= 18 else 0
+                    if n_tiles <= 0 or not (0 <= tx < n_tiles and 0 <= ty < n_tiles):
+                        return self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Tile out of range"})
+                    qs = parse_qs(parsed.query)
+                    src_param = str(qs.get("src", ["esri"])[0]).strip().lower()
+                    if src_param not in ("auto", "esri", "nlsc", "gsi"):
+                        return self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid tile source"})
+                    raw = manager.ortho_source.fetch_tile_jpeg_bytes(tz, tx, ty, provider=src_param)
+                    if raw is None:
+                        return self._send(HTTPStatus.NOT_FOUND, "text/plain", b"Tile not found")
+                    return self._send(
+                        HTTPStatus.OK,
+                        "image/jpeg",
+                        raw,
+                        extra_headers={"Cache-Control": "public, max-age=604800, immutable"},
+                    )
+                return self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid ortho tile path"})
             if path == "/api/scenes":
                 return self._send_json(HTTPStatus.OK, {"scenes": manager.list_scenes()})
             if path == "/api/render/status":
@@ -314,6 +347,7 @@ def make_manager_handler(
                     near_center_n = float(body["near_center_n"]) if body.get("near_center_n") is not None else None
                     update_fg = bool(body.get("update_fg", True))
                     update_near = bool(body.get("update_near", False))
+                    skip_near_ortho = bool(body.get("skip_near_ortho", False))
                     origin_lat = float(body["origin_lat"]) if body.get("origin_lat") is not None else None
                     origin_lon = float(body["origin_lon"]) if body.get("origin_lon") is not None else None
                     res = manager.stream_gpu_patch(
@@ -327,6 +361,7 @@ def make_manager_handler(
                         fg_center_n=fg_center_n,
                         near_center_e=near_center_e,
                         near_center_n=near_center_n,
+                        skip_near_ortho=skip_near_ortho,
                     )
                     if not res.get("ok"):
                         return self._send_json(HTTPStatus.NOT_FOUND, res)

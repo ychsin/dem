@@ -834,6 +834,86 @@ def test_gpu_cache_rejects_stale_origin_and_older_mtime(tmp_path):
     assert _load_cached_gpu_terrain("kamikochi", cache_path, meta_fuji, expected_radius_m=75240.0) is None
 
 
+def test_virtual_texture_ortho_tile_endpoint_and_regional_routing(tmp_path):
+    """Verify /api/tile/ortho/{z}/{x}/{y}.jpg, /tile_manager.js, and TW/JP/Global routing."""
+    import io
+    import threading
+    import urllib.request
+    from http.server import ThreadingHTTPServer
+    from pathlib import Path
+    from PIL import Image
+
+    from dem_renderer.imagery import (
+        ESRI_IMAGERY_URL,
+        GSI_SEAMLESSPHOTO_URL,
+        NLSC_PHOTO2_URL,
+        OrthophotoSource,
+        lonlat_to_tile,
+    )
+    from dem_renderer.scene_manager import SceneManager
+    from dem_renderer.viewer_server import make_manager_handler
+
+    src = OrthophotoSource(name="nlsc_photo2", cache_dir=tmp_path / "nlsc_photo2")
+    # auto: Taiwan -> NLSC PHOTO2; Japan & Europe -> Esri directly
+    tx_tw, ty_tw = lonlat_to_tile(121.564, 25.034, 14)
+    _, p_tw, _ = src._resolve_tile_source(14, tx_tw, ty_tw, provider="auto")
+    assert p_tw == NLSC_PHOTO2_URL
+    tx_jp, ty_jp = lonlat_to_tile(138.727, 35.360, 14)
+    c_jp_esri, p_jp_auto, _ = src._resolve_tile_source(14, tx_jp, ty_jp, provider="auto")
+    assert p_jp_auto == ESRI_IMAGERY_URL
+    # explicit provider="esri" -> Esri everywhere (including Taiwan & Japan)
+    _, p_tw_esri, _ = src._resolve_tile_source(14, tx_tw, ty_tw, provider="esri")
+    assert p_tw_esri == ESRI_IMAGERY_URL
+    # explicit provider="gsi" -> Japan GSI seamlessphoto with Esri fallback
+    c_jp_gsi, p_jp_gsi, fb_jp_gsi = src._resolve_tile_source(14, tx_jp, ty_jp, provider="gsi")
+    assert p_jp_gsi == GSI_SEAMLESSPHOTO_URL
+    assert fb_jp_gsi == ESRI_IMAGERY_URL
+
+    # Pre-seed distinct Esri vs GSI cached JPEG tiles and verify ?src= routing + Cache-Control header
+    buf_esri = io.BytesIO()
+    Image.new("RGB", (256, 256), (20, 90, 40)).save(buf_esri, format="JPEG", quality=85)
+    c_jp_esri.parent.mkdir(parents=True, exist_ok=True)
+    c_jp_esri.write_bytes(buf_esri.getvalue())
+
+    buf_gsi = io.BytesIO()
+    Image.new("RGB", (256, 256), (200, 210, 220)).save(buf_gsi, format="JPEG", quality=85)
+    c_jp_gsi.parent.mkdir(parents=True, exist_ok=True)
+    c_jp_gsi.write_bytes(buf_gsi.getvalue())
+
+    proj_root = Path(__file__).resolve().parents[1]
+    gpu_js = (proj_root / "src" / "dem_renderer" / "viewer_static" / "gpu_viewer.js").read_text(encoding="utf-8")
+    assert 'this.tileSource = "esri"' in gpu_js
+    assert 'id="gpuTileSrcSel"' in gpu_js
+
+    mgr = SceneManager(output_dir=tmp_path / "out", project_root=proj_root, points_paths=[])
+    mgr.ortho_source = src
+    server = ThreadingHTTPServer(("127.0.0.1", 0), make_manager_handler(mgr))
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        base = f"http://127.0.0.1:{port}"
+        with urllib.request.urlopen(f"{base}/tile_manager.js") as r:
+            assert r.status == 200
+            js_text = r.read().decode("utf-8")
+            assert "class OrthoVirtualTexture" in js_text
+        # Default (no ?src) and ?src=esri serve Esri tile
+        with urllib.request.urlopen(f"{base}/api/tile/ortho/14/{tx_jp}/{ty_jp}.jpg") as r:
+            assert r.status == 200
+            assert r.headers.get("Content-Type") == "image/jpeg"
+            assert "immutable" in (r.headers.get("Cache-Control") or "")
+            data_esri = r.read()
+            assert data_esri == buf_esri.getvalue()
+        # ?src=gsi serves GSI tile
+        with urllib.request.urlopen(f"{base}/api/tile/ortho/14/{tx_jp}/{ty_jp}.jpg?src=gsi") as r:
+            assert r.status == 200
+            assert r.read() == buf_gsi.getvalue()
+    finally:
+        server.shutdown()
+        server.server_close()
+        mgr.close()
+
+
 
 
 
