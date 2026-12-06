@@ -31,6 +31,20 @@ class GPUTerrainConfig:
     near_tex_res_m: float = 6.0
     fg_radius_m: float = 4_000.0
     fg_tex_res_m: float = 2.0
+    vt_max_layers: int = 1024
+    vt_max_zoom: int = 17
+    vt_zoom_bias: float = 1.0
+    vt_max_concurrent: int = 10
+    vt_default_source: str = "esri"
+
+    def vt_config_dict(self) -> Dict[str, Any]:
+        return {
+            "max_layers": int(self.vt_max_layers),
+            "max_zoom": int(self.vt_max_zoom),
+            "zoom_bias": float(self.vt_zoom_bias),
+            "max_concurrent": int(self.vt_max_concurrent),
+            "default_source": str(self.vt_default_source),
+        }
 
 
 class DEMRegistry:
@@ -62,6 +76,9 @@ class DEMRegistry:
         if not isinstance(gpu_raw, dict):
             gpu_raw = {}
         gpu_radius_raw = gpu_raw.get("radius_m")
+        vt_src_raw = str(gpu_raw.get("vt_default_source", "esri")).strip().lower()
+        if vt_src_raw not in ("esri", "auto", "nlsc", "gsi"):
+            vt_src_raw = "esri"
         gpu_cfg = GPUTerrainConfig(
             radius_m=max(1_000.0, float(gpu_radius_raw if gpu_radius_raw is not None else default_range_m)),
             res_m=max(5.0, float(gpu_raw.get("res_m", 40.0))),
@@ -71,6 +88,11 @@ class DEMRegistry:
             near_tex_res_m=max(0.5, float(gpu_raw.get("near_tex_res_m", 6.0))),
             fg_radius_m=max(500.0, float(gpu_raw.get("fg_radius_m", 4_000.0))),
             fg_tex_res_m=max(0.5, float(gpu_raw.get("fg_tex_res_m", 2.0))),
+            vt_max_layers=max(64, min(2048, int(gpu_raw.get("vt_max_layers", 1024)))),
+            vt_max_zoom=max(11, min(17, int(gpu_raw.get("vt_max_zoom", 17)))),
+            vt_zoom_bias=max(-2.0, min(2.0, float(gpu_raw.get("vt_zoom_bias", 1.0)))),
+            vt_max_concurrent=max(2, min(24, int(gpu_raw.get("vt_max_concurrent", 10)))),
+            vt_default_source=vt_src_raw,
         )
 
         sources: List[DEMSource] = []

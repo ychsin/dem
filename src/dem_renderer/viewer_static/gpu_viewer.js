@@ -39,6 +39,7 @@ class GPUViewer {
     this.fgOrthoTex = null;
     this.vt = null;
     this.tileSource = "esri";
+    this._userSelectedTileSource = false;
     this.anisoExt = null;
     this.maxTexSize = this.gl.getParameter(this.gl.MAX_TEXTURE_SIZE) || 4096;
     this.qualityMode = "auto";
@@ -155,9 +156,12 @@ class GPUViewer {
     uniform sampler2D u_fgOrthoMap;
 
     uniform int u_vt_enabled;
+    uniform int u_vt_max_zoom;
+    uniform float u_vt_zoom_bias;
+    uniform float u_vt_pixel_scale;
     uniform vec2 u_vt_origin_rad;
     uniform vec2 u_vt_inv_radii;
-    uniform ivec2 u_vt_pt_origin[6];
+    uniform ivec2 u_vt_pt_origin[7];
     uniform sampler2DArray u_vtAtlas;
     uniform usampler2DArray u_vtPageTable;
 
@@ -235,13 +239,14 @@ class GPUViewer {
       vec2 dMdx = vec2(dPdx.x * dMx_dE, dPdx.y * dMy_dN);
       vec2 dMdy = vec2(dPdy.x * dMx_dE, dPdy.y * dMy_dN);
 
-      // Select zoom level from isotropic distance footprint (matching tile_manager.js),
-      // never from grazing-stretched max(dMdx, dMdy) — prevents coarse/different-season tile streaks on steep ridges.
-      float isoMeters = max(0.8, tHit * u_pixel_scale);
+      // Select zoom level from autoScale-invariant isotropic distance footprint (exact match with tile_manager.js),
+      // configured via dem_sources.yaml (vt_zoom_bias / vt_max_zoom); invariant under pure camera rotation!
+      float isoMeters = max(0.4, tHit * u_vt_pixel_scale);
       float isoFootprint = isoMeters * 0.9 * dMx_dE * 256.0;
-      int desiredZ = clamp(int(round(-log2(max(isoFootprint, 1e-9)))), 11, 16);
+      int maxZ = clamp(u_vt_max_zoom, 11, 17);
+      int desiredZ = clamp(int(round(-log2(max(isoFootprint, 1e-9)) + u_vt_zoom_bias)), 11, maxZ);
 
-      for (int z = 16; z >= 11; z--) {
+      for (int z = 17; z >= 11; z--) {
         if (z > desiredZ) continue;
         int zi = z - 11;
         float scale = exp2(float(z));
@@ -611,29 +616,54 @@ class GPUViewer {
     }
   }
 
-  ensureGlExtensions() {
-    if (this._glExtReady) return;
-    const gl = this.gl;
-    gl.getExtension("OES_texture_float_linear");
-    gl.getExtension("EXT_color_buffer_float");
-    this.anisoExt =
-      gl.getExtension("EXT_texture_filter_anisotropic") ||
-      gl.getExtension("MOZ_EXT_texture_filter_anisotropic") ||
-      gl.getExtension("WEBKIT_EXT_texture_filter_anisotropic");
-    if (!this.vt && typeof window !== "undefined" && typeof window.OrthoVirtualTexture === "function") {
-      this.vt = new window.OrthoVirtualTexture(gl, this.anisoExt, { source: this.tileSource });
-      let lastHudT = 0;
-      this.vt._onTileUploaded = () => {
-        if (!this.isRunning) return;
-        this.requestRender(false);
-        const now = performance.now();
-        if (now - lastHudT > 220) {
-          lastHudT = now;
-          this.updateHUD();
-        }
-      };
+  _initVirtualTexture(vtCfg = null) {
+    if (typeof window === "undefined" || typeof window.OrthoVirtualTexture !== "function") return;
+    const cfg = vtCfg && typeof vtCfg === "object" ? vtCfg : {};
+    if (!this._userSelectedTileSource && cfg.default_source && ["esri", "auto", "nlsc", "gsi"].includes(cfg.default_source)) {
+      this.tileSource = cfg.default_source;
     }
-    this._glExtReady = true;
+    const reqLayers = cfg.max_layers != null ? Math.round(Number(cfg.max_layers)) : 1024;
+    if (this.vt) {
+      if (this.vt.requestedLayers === reqLayers) {
+        this.vt.configure(cfg);
+        return;
+      }
+      this.vt.dispose();
+      this.vt = null;
+    }
+    this.vt = new window.OrthoVirtualTexture(this.gl, this.anisoExt, {
+      source: this.tileSource,
+      maxLayers: reqLayers,
+      maxZoom: cfg.max_zoom != null ? Number(cfg.max_zoom) : 17,
+      zoomBias: cfg.zoom_bias != null ? Number(cfg.zoom_bias) : 1.0,
+      maxConcurrent: cfg.max_concurrent != null ? Number(cfg.max_concurrent) : 10,
+    });
+    let lastHudT = 0;
+    this.vt._onTileUploaded = () => {
+      if (!this.isRunning) return;
+      this.requestRender(false);
+      const now = performance.now();
+      if (now - lastHudT > 220) {
+        lastHudT = now;
+        this.updateHUD();
+      }
+    };
+  }
+
+  ensureGlExtensions(vtCfg = null) {
+    if (!this._glExtReady) {
+      const gl = this.gl;
+      gl.getExtension("OES_texture_float_linear");
+      gl.getExtension("EXT_color_buffer_float");
+      this.anisoExt =
+        gl.getExtension("EXT_texture_filter_anisotropic") ||
+        gl.getExtension("MOZ_EXT_texture_filter_anisotropic") ||
+        gl.getExtension("WEBKIT_EXT_texture_filter_anisotropic");
+      this._glExtReady = true;
+    }
+    if (!this.vt || vtCfg) {
+      this._initVirtualTexture(vtCfg);
+    }
   }
 
   async loadScene() {
@@ -646,7 +676,7 @@ class GPUViewer {
       throw new Error(msg);
     }
     const meta = await metaResp.json();
-    this.ensureGlExtensions();
+    this.ensureGlExtensions(meta.virtual_texture || null);
 
     this.updateHUD("載入多層高解析 DEM 與航照圖磚 (2m/6m/22.5m)...");
     const assets = await this.fetchTerrainAssets(meta);
@@ -803,6 +833,9 @@ class GPUViewer {
       this.camPos[0] = newCamPos[0];
       this.camPos[1] = newCamPos[1];
       this.camPos[2] = newCamPos[2];
+    }
+    if (meta.virtual_texture) {
+      this.ensureGlExtensions(meta.virtual_texture);
     }
     if (this.vt && this.vt.ready && meta.enu_origin) {
       this.vt.setOrigin(meta.enu_origin.lat, meta.enu_origin.lon);
@@ -1229,6 +1262,19 @@ class GPUViewer {
     }
   }
 
+  getVtPixelScale() {
+    const cssW = Math.max(1, this.canvas.clientWidth || 1280);
+    const cssH = Math.max(1, this.canvas.clientHeight || 720);
+    const fixedDpr = Math.min(window.devicePixelRatio || 1, 1.5);
+    const refH = Math.max(1, cssH * fixedDpr);
+    const aspect = cssW / cssH;
+    if (this.projection === 1) {
+      const outFrame = this.computeOutputFrame(cssW, cssH);
+      return outFrame.canvasEqVfovRad / refH;
+    }
+    return (2.0 * Math.tan(this.hfov * 0.5) / aspect) / refH;
+  }
+
   renderFrame() {
     const gl = this.gl;
     const rawDpr = window.devicePixelRatio || 1;
@@ -1285,6 +1331,7 @@ class GPUViewer {
     gl.uniform1f(gl.getUniformLocation(this.program, "u_min_step_factor"), minStepFactor);
     gl.uniform1f(gl.getUniformLocation(this.program, "u_slope_bound"), slopeBound);
     gl.uniform1f(gl.getUniformLocation(this.program, "u_pixel_scale"), pixelScale);
+    gl.uniform1f(gl.getUniformLocation(this.program, "u_vt_pixel_scale"), this.getVtPixelScale());
     gl.uniform1i(gl.getUniformLocation(this.program, "u_max_steps"), maxSteps);
 
     const b = this.meta.bounds;
@@ -1409,6 +1456,7 @@ class GPUViewer {
       srcSel.onchange = (e) => {
         e.stopPropagation();
         this.tileSource = srcSel.value || "esri";
+        this._userSelectedTileSource = true;
         srcSel.blur();
         if (this.vt && this.vt.ready) {
           this.vt.setSource(this.tileSource);

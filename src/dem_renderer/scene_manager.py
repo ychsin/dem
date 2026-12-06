@@ -252,6 +252,9 @@ class SceneManager:
             "gpu_radius_m": float(reg.gpu_terrain.radius_m),
         }
 
+    def get_vt_config(self) -> Dict[str, Any]:
+        return self.registry.gpu_terrain.vt_config_dict()
+
     def get_gpu_terrain(self, scene_id: Optional[str] = None) -> Optional[Any]:
         with self._lock:
             reg = self.registry

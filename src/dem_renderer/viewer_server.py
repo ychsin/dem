@@ -223,6 +223,8 @@ def make_manager_handler(
                         return self._send_json(HTTPStatus.NOT_FOUND, {"error": "GPU terrain not available"})
                     from dem_renderer.points import extract_gpu_terrain_points
                     meta = pkg.metadata_dict()
+                    if hasattr(manager, "get_vt_config"):
+                        meta["virtual_texture"] = manager.get_vt_config()
                     ref_k = float(active.scene.metadata.get("render", {}).get("refraction_k", 0.13)) if active else 0.13
                     meta["points"] = extract_gpu_terrain_points(
                         manager.raw_points,
@@ -390,6 +392,8 @@ def make_manager_handler(
                     active = manager.get_active()
                     from dem_renderer.points import extract_gpu_terrain_points
                     meta = pkg.metadata_dict()
+                    if hasattr(manager, "get_vt_config"):
+                        meta["virtual_texture"] = manager.get_vt_config()
                     ref_k = float(active.scene.metadata.get("render", {}).get("refraction_k", 0.13)) if active else 0.13
                     meta["points"] = extract_gpu_terrain_points(
                         manager.raw_points,

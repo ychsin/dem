@@ -9,18 +9,21 @@ class OrthoVirtualTexture {
     this.gl = gl;
     this.anisoExt = anisoExt;
 
-    this.MIN_Z = opts.minZoom ?? 11;
-    this.MAX_Z = opts.maxZoom ?? 16;
-    this.NUM_Z = this.MAX_Z - this.MIN_Z + 1; // 6 levels: z=11..16
+    this.MIN_Z = 11;
+    this.MAX_Z = 17;
+    this.NUM_Z = this.MAX_Z - this.MIN_Z + 1; // 7 levels: z=11..17
+    this.activeMaxZoom = Math.max(this.MIN_Z, Math.min(this.MAX_Z, Math.round(opts.maxZoom ?? 17)));
+    this.zoomBias = Number.isFinite(opts.zoomBias) ? Math.max(-2.0, Math.min(2.0, Number(opts.zoomBias))) : 1.0;
     this.TILE_SIZE = 256;
     this.MIP_LEVELS = 9; // 256 -> 128 -> 64 -> 32 -> 16 -> 8 -> 4 -> 2 -> 1
-    this.PT_SIZE = 512;  // 512x512 tiles per zoom level (covers >±125km even at z=16)
+    this.PT_SIZE = 512;  // 512x512 tiles per zoom level (covers >±70km even at z=17)
     this.EMPTY_SLOT = 65535;
-    this.MAX_CONCURRENT = opts.maxConcurrent ?? 8;
+    this.MAX_CONCURRENT = Math.max(2, Math.min(24, Math.round(opts.maxConcurrent ?? 10)));
 
     const hwMaxLayers = gl.getParameter(gl.MAX_ARRAY_TEXTURE_LAYERS) || 256;
-    const requestedLayers = opts.maxLayers ?? 384;
-    this.maxLayers = Math.max(64, Math.min(requestedLayers, hwMaxLayers, 512));
+    const requestedLayers = Math.round(opts.maxLayers ?? 1024);
+    this.requestedLayers = requestedLayers;
+    this.maxLayers = Math.max(64, Math.min(requestedLayers, hwMaxLayers, 2048));
 
     this.atlasTex = null;
     this.pageTableTex = null;
@@ -233,20 +236,45 @@ class OrthoVirtualTexture {
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
   }
 
-  _allocateSlot(excludeCurrentFrame = true) {
+  _tileCenterDistSq(z, x, y, camX, camY) {
+    const n = 1 << z;
+    const lonDeg = ((x + 0.5) / n) * 360.0 - 180.0;
+    const mercN = Math.PI - (2.0 * Math.PI * (y + 0.5)) / n;
+    const latRad = Math.atan(Math.sinh(mercN));
+    const lonRad = lonDeg * (Math.PI / 180.0);
+    const e = (lonRad - this.originLonRad) * Math.max(0.05, Math.cos(latRad)) / this.invN;
+    const north = (latRad - this.originLatRad) / this.invM;
+    const dx = e - camX;
+    const dy = north - camY;
+    return dx * dx + dy * dy;
+  }
+
+  _allocateSlot(excludeRecent = true) {
     if (this.freeSlots.length > 0) return this.freeSlots.pop();
+    const now = performance.now();
+    const camX = this._lastCamX || 0;
+    const camY = this._lastCamY || 0;
+    // Protect tiles seen within the last ~2.5s (or last 8 update cycles) so sparse-ray jitter
+    // never evicts a currently visible tile during rotation.
+    const recentFrameFloor = this.frameSeq - 8;
+    const recentTimeFloor = now - 2500;
     let victim = null;
+    let victimScore = -Infinity;
     for (const entry of this.loaded.values()) {
-      if (excludeCurrentFrame && entry.lastUsedFrame >= this.frameSeq) continue;
-      if (
-        !victim ||
-        entry.lastUsedFrame < victim.lastUsedFrame ||
-        (entry.lastUsedFrame === victim.lastUsedFrame && entry.z > victim.z)
-      ) {
+      if (excludeRecent && (entry.lastUsedFrame >= recentFrameFloor || entry.lastUsedTime >= recentTimeFloor)) {
+        continue;
+      }
+      // Prefer evicting tiles that are BOTH older AND farther from the current camera
+      // (so rotating 360° in place keeps surrounding nearby tiles resident; never penalize high z!).
+      const ageSec = Math.max(0.0, (now - (entry.lastUsedTime || 0)) * 0.001);
+      const distKm = Math.sqrt(this._tileCenterDistSq(entry.z, entry.x, entry.y, camX, camY)) * 0.001;
+      const score = ageSec * 4.0 + distKm * 1.5;
+      if (score > victimScore) {
+        victimScore = score;
         victim = entry;
       }
     }
-    if (!victim && excludeCurrentFrame) return this._allocateSlot(false);
+    if (!victim && excludeRecent) return this._allocateSlot(false);
     if (!victim) return -1;
     this.loaded.delete(victim.key);
     this._setPageTableCell(victim.z, victim.x, victim.y, this.EMPTY_SLOT);
@@ -284,9 +312,11 @@ class OrthoVirtualTexture {
   _uploadTileBitmap(z, x, y, bitmap) {
     if (!this.ready) return;
     const key = `${z}/${x}/${y}`;
+    const now = performance.now();
     const existing = this.loaded.get(key);
     if (existing) {
       existing.lastUsedFrame = this.frameSeq;
+      existing.lastUsedTime = now;
       return;
     }
     const slot = this._allocateSlot(true);
@@ -303,32 +333,34 @@ class OrthoVirtualTexture {
     );
     this._generateLayerMipmaps(slot);
 
-    const entry = { key, z, x, y, slot, lastUsedFrame: this.frameSeq };
+    const entry = { key, z, x, y, slot, lastUsedFrame: this.frameSeq, lastUsedTime: now };
     this.loaded.set(key, entry);
     this._setPageTableCell(z, x, y, slot);
   }
 
   _registerNeeded(neededMap, z, x, y, priority, now) {
-    if (z < this.MIN_Z || z > this.MAX_Z) return;
+    if (z < this.MIN_Z || z > this.MAX_Z) return false;
     const n = 1 << z;
-    if (x < 0 || y < 0 || x >= n || y >= n) return;
+    if (x < 0 || y < 0 || x >= n || y >= n) return false;
     const zi = z - this.MIN_Z;
     const rx = x - this.ptOrigin[zi * 2];
     const ry = y - this.ptOrigin[zi * 2 + 1];
-    if (rx < 0 || ry < 0 || rx >= this.PT_SIZE || ry >= this.PT_SIZE) return;
+    if (rx < 0 || ry < 0 || rx >= this.PT_SIZE || ry >= this.PT_SIZE) return false;
 
     const key = `${z}/${x}/${y}`;
     const loaded = this.loaded.get(key);
     if (loaded) {
       loaded.lastUsedFrame = this.frameSeq;
-      return;
+      loaded.lastUsedTime = now;
+      return true;
     }
     const failedAt = this.failedUntil.get(key);
-    if (failedAt && now < failedAt) return;
+    if (failedAt && now < failedAt) return false;
     const prev = neededMap.get(key);
     if (!prev || priority < prev.priority) {
       neededMap.set(key, { key, z, x, y, priority });
     }
+    return false;
   }
 
   update(viewer, now, force = false) {
@@ -340,6 +372,8 @@ class OrthoVirtualTexture {
     const b = viewer.meta.bounds;
     const rEff = viewer.meta.r_eff || 7315000.0;
     const roX = viewer.camPos[0], roY = viewer.camPos[1], roZ = viewer.camPos[2];
+    this._lastCamX = roX;
+    this._lastCamY = roY;
     const az = viewer.azimuth, el = viewer.elevation;
     const fX = Math.sin(az) * Math.cos(el), fY = Math.cos(az) * Math.cos(el), fZ = Math.sin(el);
     const rX = Math.cos(az), rY = -Math.sin(az);
@@ -347,14 +381,15 @@ class OrthoVirtualTexture {
 
     const cssW = Math.max(1, viewer.canvas.clientWidth || 1280);
     const cssH = Math.max(1, viewer.canvas.clientHeight || 720);
-    const dpr = Math.min(window.devicePixelRatio || 1, viewer.qualityMode === "perf" ? 0.7 : 1.75);
-    const effH = Math.max(1, cssH * dpr);
     const aspect = cssW / cssH;
     const outFrame = viewer.computeOutputFrame(cssW, cssH);
     const eqVfov = outFrame.canvasEqVfovRad;
     const tanHalfH = Math.tan(viewer.hfov * 0.5);
     const tanHalfV = tanHalfH / aspect;
-    const pixelScale = viewer.projection === 1 ? eqVfov / effH : (2.0 * tanHalfV) / effH;
+    // Use the exact same autoScale-invariant VT pixel scale as the fragment shader!
+    const pixelScale = typeof viewer.getVtPixelScale === "function"
+      ? viewer.getVtPixelScale()
+      : (viewer.projection === 1 ? eqVfov : 2.0 * tanHalfV) / Math.max(1, cssH * Math.min(window.devicePixelRatio || 1, 1.5));
 
     const needed = new Map();
     const MERC_WORLD = 40075016.68557849;
@@ -398,39 +433,50 @@ class OrthoVirtualTexture {
 
         const [lon, lat] = this.enuToLonLat(hitX, hitY);
         const cosLat = Math.max(0.05, Math.cos(lat * (Math.PI / 180.0)));
-        const mPerPx = Math.max(0.8, hitT * pixelScale);
+        const mPerPx = Math.max(0.4, hitT * pixelScale);
         const desiredZ = Math.max(
           this.MIN_Z,
-          Math.min(this.MAX_Z, Math.round(Math.log2((MERC_WORLD * cosLat) / (256.0 * mPerPx * 0.9))))
+          Math.min(this.activeMaxZoom, Math.round(Math.log2((MERC_WORLD * cosLat) / (256.0 * mPerPx * 0.9)) + this.zoomBias))
         );
         const centerBias = 1.0 + 0.35 * (ndcX * ndcX + ndcY * ndcY);
 
-        let [tx, ty] = OrthoVirtualTexture.lonLatToTile(lon, lat, desiredZ);
-        // Also warm 4-adjacent neighbors at desiredZ for close/mid ridges so steep flanks never miss a border tile
-        if (hitT < 16000.0) {
-          const adjPrio = (desiredZ - this.MIN_Z) * 100000.0 + hitT * centerBias + 18000.0;
-          this._registerNeeded(needed, desiredZ, tx - 1, ty, adjPrio, now);
-          this._registerNeeded(needed, desiredZ, tx + 1, ty, adjPrio, now);
-          this._registerNeeded(needed, desiredZ, tx, ty - 1, adjPrio, now);
-          this._registerNeeded(needed, desiredZ, tx, ty + 1, adjPrio, now);
+        // If desiredZ recently 404'd for this location, step down immediately to the next available zoom
+        let targetZ = desiredZ;
+        let tx = 0, ty = 0;
+        while (targetZ >= this.MIN_Z) {
+          [tx, ty] = OrthoVirtualTexture.lonLatToTile(lon, lat, targetZ);
+          const failUntil = this.failedUntil.get(`${targetZ}/${tx}/${ty}`);
+          if (!failUntil || now >= failUntil || targetZ === this.MIN_Z) break;
+          targetZ--;
         }
-        for (let z = desiredZ; z >= this.MIN_Z; z--) {
-          const prio = (z - this.MIN_Z) * 100000.0 + hitT * centerBias;
-          this._registerNeeded(needed, z, tx, ty, prio, now);
-          tx >>= 1; ty >>= 1;
+
+        const prioMain = hitT * centerBias;
+        const alreadyLoaded = this._registerNeeded(needed, targetZ, tx, ty, prioMain + 40000.0, now);
+        // Warm 4-adjacent neighbors at targetZ for close/mid ridges so steep flanks never miss a border tile
+        if (hitT < 16000.0) {
+          const adjPrio = prioMain + 65000.0;
+          this._registerNeeded(needed, targetZ, tx - 1, ty, adjPrio, now);
+          this._registerNeeded(needed, targetZ, tx + 1, ty, adjPrio, now);
+          this._registerNeeded(needed, targetZ, tx, ty - 1, adjPrio, now);
+          this._registerNeeded(needed, targetZ, tx, ty + 1, adjPrio, now);
+        }
+        // Only fetch a single coarse quick-preview ancestor (targetZ - 2) when targetZ is NOT yet loaded!
+        // Saves ~55% of GPU atlas slots so 360° surrounding high-res tiles stay resident without LRU thrashing.
+        if (!alreadyLoaded && targetZ >= this.MIN_Z + 2) {
+          const previewZ = targetZ - 2;
+          this._registerNeeded(needed, previewZ, tx >> 2, ty >> 2, prioMain, now);
         }
       }
     }
 
+    // Light camera-surround warmup at z=15 (3x3) so spinning 360° in place always has immediate high-res coverage
     const [camLon, camLat] = this.enuToLonLat(roX, roY);
-    for (const wz of [13, 14, 15]) {
-      if (wz < this.MIN_Z || wz > this.MAX_Z) continue;
-      const [cx, cy] = OrthoVirtualTexture.lonLatToTile(camLon, camLat, wz);
-      for (let dy = -1; dy <= 1; dy++) {
-        for (let dx = -1; dx <= 1; dx++) {
-          const ringPrio = (wz - this.MIN_Z) * 100000.0 + 40000.0 + (dx * dx + dy * dy) * 500.0;
-          this._registerNeeded(needed, wz, cx + dx, cy + dy, ringPrio, now);
-        }
+    const wz = Math.min(this.activeMaxZoom, 15);
+    const [cx, cy] = OrthoVirtualTexture.lonLatToTile(camLon, camLat, wz);
+    for (let dy = -1; dy <= 1; dy++) {
+      for (let dx = -1; dx <= 1; dx++) {
+        const ringPrio = 95000.0 + (dx * dx + dy * dy) * 500.0;
+        this._registerNeeded(needed, wz, cx + dx, cy + dy, ringPrio, now);
       }
     }
 
@@ -494,12 +540,27 @@ class OrthoVirtualTexture {
     }
   }
 
+  configure(cfg = {}) {
+    if (!cfg || typeof cfg !== "object") return;
+    if (cfg.max_zoom != null && Number.isFinite(Number(cfg.max_zoom))) {
+      this.activeMaxZoom = Math.max(this.MIN_Z, Math.min(this.MAX_Z, Math.round(Number(cfg.max_zoom))));
+    }
+    if (cfg.zoom_bias != null && Number.isFinite(Number(cfg.zoom_bias))) {
+      this.zoomBias = Math.max(-2.0, Math.min(2.0, Number(cfg.zoom_bias)));
+    }
+    if (cfg.max_concurrent != null && Number.isFinite(Number(cfg.max_concurrent))) {
+      this.MAX_CONCURRENT = Math.max(2, Math.min(24, Math.round(Number(cfg.max_concurrent))));
+    }
+  }
+
   bindUniforms(program, atlasUnit = 5, pageTableUnit = 6) {
     const gl = this.gl;
     if (!this._uLocs || this._uProg !== program) {
       this._uProg = program;
       this._uLocs = {
         enabled: gl.getUniformLocation(program, "u_vt_enabled"),
+        maxZoom: gl.getUniformLocation(program, "u_vt_max_zoom"),
+        zoomBias: gl.getUniformLocation(program, "u_vt_zoom_bias"),
         originRad: gl.getUniformLocation(program, "u_vt_origin_rad"),
         invRadii: gl.getUniformLocation(program, "u_vt_inv_radii"),
         ptOrigin: gl.getUniformLocation(program, "u_vt_pt_origin") || gl.getUniformLocation(program, "u_vt_pt_origin[0]"),
@@ -510,6 +571,8 @@ class OrthoVirtualTexture {
     const u = this._uLocs;
     const active = this.ready && this.loaded.size > 0 ? 1 : 0;
     gl.uniform1i(u.enabled, active);
+    if (u.maxZoom) gl.uniform1i(u.maxZoom, this.activeMaxZoom);
+    if (u.zoomBias) gl.uniform1f(u.zoomBias, this.zoomBias);
     gl.uniform2f(u.originRad, this.originLatRad, this.originLonRad);
     gl.uniform2f(u.invRadii, this.invM, this.invN);
     if (u.ptOrigin) gl.uniform2iv(u.ptOrigin, this.ptOrigin);

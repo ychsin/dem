@@ -19,6 +19,12 @@ gpu_terrain:
   near_tex_res_m: 6.0
   fg_radius_m: 12000.0        # 前景 2m 超高解析航照範圍半徑 (±12 km)
   fg_tex_res_m: 2.0
+  # WebGL 2.0 虛擬貼圖 (Virtual Texture) 設定（修改後重新整理瀏覽器即可套用）
+  vt_max_layers: 1024         # GPU 圖磚池容量上限 (64~2048；每 1024 張約 350MB VRAM，受顯卡上限保護)
+  vt_max_zoom: 17             # 虛擬貼圖最高層級 (11~17；z=17 約 1.1m/px，z=16 約 2.2m/px)
+  vt_zoom_bias: 1.0           # 距離對應層級偏移量 (-2.0~+2.0；+1.0 表示每一距離比基準高一階)
+  vt_max_concurrent: 10       # 瀏覽器同時下載圖磚併發數 (2~24)
+  vt_default_source: "esri"   # 預設圖資來源: esri | auto | nlsc | gsi
 
 sources:
   # 1. 台灣內政部 20M DTM（透過 tools/download_tw_dem.py 自動下載與更新）

@@ -914,6 +914,50 @@ def test_virtual_texture_ortho_tile_endpoint_and_regional_routing(tmp_path):
         mgr.close()
 
 
+def test_virtual_texture_config_from_yaml(tmp_path):
+    """Ensure vt_* settings in dem_sources.yaml are parsed, clamped, and exposed via SceneManager.get_vt_config()."""
+    from pathlib import Path
+    from dem_renderer.dem.registry import DEMRegistry
+    from dem_renderer.scene_manager import SceneManager
+
+    cfg = tmp_path / "dem_sources.yaml"
+    cfg.write_text(
+        "\n".join([
+            'cache_dir: "cache"',
+            "default_range_m: 75000.0",
+            "gpu_terrain:",
+            "  vt_max_layers: 1536",
+            "  vt_max_zoom: 16",
+            "  vt_zoom_bias: 0.5",
+            "  vt_max_concurrent: 12",
+            '  vt_default_source: "auto"',
+            "sources: []",
+        ]),
+        encoding="utf-8",
+    )
+    reg = DEMRegistry.from_yaml(cfg, base_dir=tmp_path)
+    assert reg.gpu_terrain.vt_max_layers == 1536
+    assert reg.gpu_terrain.vt_max_zoom == 16
+    assert reg.gpu_terrain.vt_zoom_bias == 0.5
+    assert reg.gpu_terrain.vt_max_concurrent == 12
+    assert reg.gpu_terrain.vt_default_source == "auto"
+
+    proj_root = Path(__file__).resolve().parents[1]
+    mgr = SceneManager(output_dir=tmp_path / "out", project_root=proj_root, points_paths=[], dem_config=cfg)
+    try:
+        vt = mgr.get_vt_config()
+        assert vt == {
+            "max_layers": 1536,
+            "max_zoom": 16,
+            "zoom_bias": 0.5,
+            "max_concurrent": 12,
+            "default_source": "auto",
+        }
+    finally:
+        mgr.close()
+
+
+
 
 
 
