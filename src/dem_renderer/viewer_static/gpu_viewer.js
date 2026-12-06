@@ -304,7 +304,7 @@ class GPUViewer {
       // World-space fade near DEM box walls (camera-position & view-angle invariant)
       vec2 distToWall = min(pHit.xy - u_bounds.xy, u_bounds.zw - pHit.xy);
       float edgeDist = min(distToWall.x, distToWall.y);
-      float edgeFade = smoothstep(200.0, 4500.0, edgeDist);
+      float edgeFade = smoothstep(80.0, 1600.0, edgeDist);
       return mix(skyCol, orthoColor, edgeFade);
     }
 
@@ -364,7 +364,7 @@ class GPUViewer {
       vec3 bestGrazePos = vec3(0.0);
 
       if (canHit) {
-        for (int i = 0; i < 600; i++) {
+        for (int i = 0; i < 1200; i++) {
           if (i >= u_max_steps) break;
           vec3 p = ro + t * rd;
           if (rd.z >= 0.0 && p.z > zCeiling) break;
@@ -417,9 +417,9 @@ class GPUViewer {
           tPrev = t;
           hPrev = hDiff;
 
-          // Clearance-adaptive Lipschitz stepping: fast over valleys, ultra-fine near ridge crests
-          float minStep = max(2.5, t * u_min_step_factor);
-          float maxStep = clamp(t * u_step_factor, 24.0, 320.0);
+          // Clearance-adaptive Lipschitz stepping: leap across valleys, cap minStep <= 35m so sharp far peaks never tunnel
+          float minStep = min(35.0, max(2.5, t * u_min_step_factor));
+          float maxStep = clamp(t * u_step_factor, 80.0, 1200.0);
           float safeStep = hDiff / closeRate;
           float stepSize = clamp(safeStep, minStep, maxStep);
           t = min(t + stepSize, tExit);
@@ -1279,27 +1279,27 @@ class GPUViewer {
     const gl = this.gl;
     const rawDpr = window.devicePixelRatio || 1;
     let renderScale = Math.min(rawDpr, 2.0);
-    let stepFactor = 0.012;
+    let stepFactor = 0.032;
     let minStepFactor = 0.0012;
     let slopeBound = 2.6;
-    let maxSteps = 580;
+    let maxSteps = 1100;
     if (this.qualityMode === "perf") {
       renderScale = Math.min(rawDpr, 1.0) * 0.7;
-      stepFactor = 0.020;
-      minStepFactor = 0.0026;
+      stepFactor = 0.050;
+      minStepFactor = 0.0022;
       slopeBound = 2.1;
-      maxSteps = 400;
+      maxSteps = 700;
     } else if (this.qualityMode === "auto") {
       renderScale = Math.min(rawDpr, 1.75) * this.autoScale;
-      stepFactor = 0.015;
-      minStepFactor = 0.0016;
+      stepFactor = 0.040;
+      minStepFactor = 0.0014;
       slopeBound = 2.4;
-      maxSteps = 500;
+      maxSteps = 950;
       if (this.autoScale <= 0.7) {
-        stepFactor = 0.018;
-        minStepFactor = 0.0022;
+        stepFactor = 0.045;
+        minStepFactor = 0.0018;
         slopeBound = 2.2;
-        maxSteps = 440;
+        maxSteps = 800;
       }
     }
     const w = Math.max(1, Math.round(this.canvas.clientWidth * renderScale));
@@ -1827,8 +1827,8 @@ class GPUViewer {
     const rEff2 = 2.0 * this.meta.r_eff;
     const b = this.meta.bounds;
 
-    const tStart = Math.min(45.0, dist * 0.05);
-    const tEnd = dist - Math.max(120.0, dist * 0.015);
+    const tStart = Math.min(35.0, dist * 0.05);
+    const tEnd = dist - Math.max(80.0, dist * 0.006);
     if (tEnd <= tStart) return true;
 
     let t = tStart;
@@ -1838,11 +1838,15 @@ class GPUViewer {
       const pz = roZ + dz * t;
       if (px >= b.x0 && px <= b.x1 && py >= b.y0 && py <= b.y1) {
         const terrZ = this.sampleHeightAt(px, py) - (px * px + py * py) / rEff2;
-        if (terrZ > pz + 18.0) {
+        const clear = pz - terrZ;
+        if (clear < -3.0) {
           return false;
         }
+        const minS = Math.min(30.0, Math.max(18.0, t * 0.0008));
+        t += Math.max(minS, Math.min(180.0, clear / 2.2));
+      } else {
+        t += 120.0;
       }
-      t += Math.max(40.0, Math.min(260.0, t * 0.025));
     }
     return true;
   }
@@ -1874,10 +1878,12 @@ class GPUViewer {
       if (!this.enabledGrades.has(g)) continue;
       if (!this.includeLost && pt.status_code === "X") continue;
       if (pt.e < b.x0 || pt.e > b.x1 || pt.n < b.y0 || pt.n > b.y1) continue;
+      const edgeDist = Math.min(pt.e - b.x0, b.x1 - pt.e, pt.n - b.y0, b.y1 - pt.n);
+      if (edgeDist < 550.0) continue;
 
       const hSurf = this.sampleHeightAt(pt.e, pt.n);
       const rawElev = pt.elev != null && isFinite(pt.elev) ? pt.elev : hSurf;
-      const zMsl = Math.max(hSurf, Math.min(rawElev, hSurf + 100.0));
+      const zMsl = Math.max(hSurf, Math.min(rawElev, hSurf + 25.0));
       const zCurv = zMsl - (pt.e * pt.e + pt.n * pt.n) / rEff2;
 
       const vx = pt.e - roX;

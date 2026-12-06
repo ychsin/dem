@@ -393,7 +393,7 @@ class OrthoVirtualTexture {
 
     const needed = new Map();
     const MERC_WORLD = 40075016.68557849;
-    const maxRayT = Math.min(85000.0, Math.hypot(b.x1 - b.x0, b.y1 - b.y0));
+    const maxRayT = Math.min(150000.0, Math.hypot(b.x1 - b.x0, b.y1 - b.y0));
     const cols = 22, rows = 14;
 
     for (let ry = 0; ry < rows; ry++) {

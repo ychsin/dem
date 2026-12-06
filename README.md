@@ -144,9 +144,17 @@ Viewer 預設監聽 `0.0.0.0:8765` 以接受電腦與手機遠端瀏覽，支援
 ### 5. 🚀 WebGL 2.0 GPU 即時渲染模式（60 FPS 自由旋轉與漫遊飛行）
 
 Viewer 內建 **「🚀 GPU 3D 即時模式」**，點選上方工具列按鈕即可一鍵啟動：
-- **完全硬體加速**：後端將數值高程與正射航照圖磚串流至瀏覽器，在使用者 GPU 顯示晶片中執行 **GLSL 3.00 es 高度場光線步進（Ray Marching）**。
-- **60 FPS 流暢互動**：
+- **免建模高度場光線步進（Heightfield Raymarching）**：在使用者瀏覽器 WebGL 2.0 Fragment Shader 中即時執行具備地球曲率＋大氣折光修正、自適應 Lipschitz 步長（遠距 80～150 km 山頭精準繪製不穿透）、8 次二分交點細化與 1-pixel 稜線輪廓抗鋸齒（AA）的光線步進渲染。
+- **原生 XYZ 多層級虛擬貼圖（Virtual Texturing，`z=11..17`）**：
+  - 採固定顯存 `TEXTURE_2D_ARRAY` 圖磚池（預設 `1024` 層，約 `345 MiB` VRAM）搭配 `R16UI` 多層級頁表與年齡＋距離 LRU 淘汰，零 JS 解碼殘留。
+  - 透過 CPU 稀疏遮蔽探測光線僅抓取「視野內未被前山擋住」的圖磚，支援即時切換航照來源（`Esri` / `Auto` / `NLSC` / `GSI`），相關參數（`vt_max_layers`、`vt_max_zoom`、`vt_zoom_bias`、`vt_max_concurrent`、`vt_default_source`）皆可於 `config/dem_sources.yaml` 調整。
+- **統一相機狀態與 WYSIWYG 安全框**：
   - **滑鼠拖曳 / 手機觸控**：0 毫秒無延遲自由環視 360° 方位角與仰角。
   - **滾輪 / 雙指縮放**：即時平滑縮放視野範圍（HFov 10° ~ 115°）。
   - **鍵盤 WASD / 方向鍵**：自由飛行移動（W/S 前進後退、A/D 左右平移、Q/E 上升下降、Shift 4倍加速）。
-  - **視角擷取同步**：隨時點選「✕ 退出 GPU 模式」，會將當前最佳構圖的方位角、仰角與高度自動回填至「新增繪製」表單，便於批次出大圖。
+  - **精準三角點 LOS 遮蔽與視角同步**：採用與 GPU 步進一致的自適應視線遮蔽演算法與邊界裁切，且隨時可將當前 GPU 構圖無縫同步至 CPU 高解析渲染。
+
+### 6. Agent Skill / 技術架構參考
+
+若需讓其他 AI Coding Agent 快速掌握本專案的 WebGL 2.0 高度場光線步進與虛擬貼圖架構、顯存配置及程式碼對應位置，可直接參考或匯入：
+- [`skills/gpu-terrain-raymarching-vt/SKILL.md`](skills/gpu-terrain-raymarching-vt/SKILL.md)
