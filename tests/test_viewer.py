@@ -471,15 +471,25 @@ def test_gpu_texture_dimension_strictly_within_4096(tmp_path):
     r = 75240.0  # 75km snapped to 360m
     g = _build_single_layer(
         enu=enu, registry=_DummyReg(), e_min=-r, n_min=-r, e_max=r, n_max=r,
-        res_m=40.0, max_cells_per_axis=2400,
+        res_m=40.0, max_cells_per_axis=4096,
         ortho_source=_DummyOrtho(), tex_res_m=22.5, max_tex_cells_per_axis=4096,
     )
-    assert g.nx <= 2400 and g.ny <= 2400
+    assert g.nx <= 4096 and g.ny <= 4096
+    assert g.dx == pytest.approx(40.0)
     assert g.rgb_texture is not None
     assert g.rgb_texture.shape[0] <= 4096 and g.rgb_texture.shape[1] <= 4096
     assert g.x0 + (g.nx - 1) * g.dx >= r - 1.0
 
-    # Stale 4097x4097 cache must be rejected automatically
+    # At ±120 km (e.g. Xueshan -> Yushan 105 km), 4096 cap keeps < 60 m/cell resolution
+    r120 = 120240.0
+    g120 = _build_single_layer(
+        enu=enu, registry=_DummyReg(), e_min=-r120, n_min=-r120, e_max=r120, n_max=r120,
+        res_m=40.0, max_cells_per_axis=4096,
+    )
+    assert g120.nx == 4096 and g120.ny == 4096
+    assert g120.dx < 60.0
+
+    # Stale 4097x4097 texture or height cache must be rejected automatically
     bad_cache = tmp_path / "oversized.gpu_cache.npz"
     np.savez(
         bad_cache,
@@ -489,6 +499,16 @@ def test_gpu_texture_dimension_strictly_within_4096(tmp_path):
         bounds=np.array([-75240.0, -75240.0, 75240.0, 75240.0, 0.0, 1000.0, 4, 4, 40.0, 40.0, 6371000.0]),
     )
     assert _load_cached_gpu_terrain("oversized", bad_cache, {}, expected_radius_m=75240.0) is None
+
+    bad_h_cache = tmp_path / "oversized_h.gpu_cache.npz"
+    np.savez(
+        bad_h_cache,
+        version=np.array([GPU_CACHE_VERSION], dtype=np.int32),
+        height=np.zeros((4097, 4), dtype=np.float32),
+        texture=np.zeros((4, 4, 3), dtype=np.uint8),
+        bounds=np.array([-75240.0, -75240.0, 75240.0, 75240.0, 0.0, 1000.0, 4097, 4, 40.0, 40.0, 6371000.0]),
+    )
+    assert _load_cached_gpu_terrain("oversized_h", bad_h_cache, {}, expected_radius_m=75240.0) is None
 
 
 def test_gpu_dynamic_patch_streaming(tmp_path):
@@ -956,6 +976,208 @@ def test_virtual_texture_config_from_yaml(tmp_path):
     finally:
         mgr.close()
 
+
+def test_gpu_background_auto_recenter_options_and_stale_guard(tmp_path):
+    """Verify background auto-recenter skips detail ortho/disk cache and honors superseding recenter."""
+    import threading
+    import urllib.request
+    from http.server import ThreadingHTTPServer
+    from pathlib import Path
+    from unittest.mock import patch
+
+    from dem_renderer.gpu_terrain import GPUTerrainPackage
+    from dem_renderer.scene_manager import SceneManager
+    from dem_renderer.viewer_server import make_manager_handler
+
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    h_arr = np.full((8, 8), 500.0, dtype=np.float32)
+    t_arr = np.full((8, 8, 3), 120, dtype=np.uint8)
+
+    def _make_pkg(sid: str, lat0: float, lon0: float) -> GPUTerrainPackage:
+        return GPUTerrainPackage(
+            scene_id=sid, lat0=lat0, lon0=lon0, alt0=1000.0, cam_z_enu=1000.0,
+            x0=-75000.0, y0=-75000.0, x1=75000.0, y1=75000.0,
+            z_min=0.0, z_max=1000.0, nx=8, ny=8, dx=20000.0, dy=20000.0,
+            height_f32=h_arr, texture_rgb=t_arr, r_eff=7315000.0,
+            camera_meta={"lat": lat0, "lon": lon0, "altitude_msl_m": 1000.0},
+            shading_meta={"haze_density": 0.5},
+            near_bounds=(-12000.0, -12000.0, 12000.0, 12000.0),
+            near_height_f32=h_arr,
+        )
+
+    pkg_bg = _make_pkg("bg_pkg", 37.2, 138.5)
+    pkg_manual = _make_pkg("manual_pkg", 37.5, 138.8)
+
+    root = Path(__file__).resolve().parents[1]
+    mgr = SceneManager(output_dir=out_dir, project_root=root, points_paths=[])
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), make_manager_handler(mgr))
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+        # 1. Background auto-recenter forwards skip_detail_ortho=True & save_cache=False & cache_dir=None
+        with patch("dem_renderer.gpu_terrain.build_gpu_terrain", return_value=pkg_bg) as mock_build:
+            req = urllib.request.Request(
+                f"{base}/api/gpu/recenter",
+                data=json.dumps({
+                    "lat": 37.2,
+                    "lon": 138.5,
+                    "alt": 1200.0,
+                    "radius_m": 75000.0,
+                    "skip_detail_ortho": True,
+                    "background": True,
+                }).encode(),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            res = json.loads(urllib.request.urlopen(req).read())
+            assert res["scene_id"] == "bg_pkg"
+            kw = mock_build.call_args.kwargs
+            assert kw["skip_detail_ortho"] is True
+            assert kw["save_cache"] is False
+            assert kw["cache_dir"] is None
+
+        # 2. If a newer recenter runs while a background recenter is in flight, background returns stale=True
+        def _superseded_build(**kwargs):
+            with mgr._lock:
+                mgr._gpu_recenter_seq += 1
+                mgr._gpu_cache["_standalone"] = pkg_manual
+            return pkg_bg
+
+        with patch("dem_renderer.gpu_terrain.build_gpu_terrain", side_effect=_superseded_build):
+            req = urllib.request.Request(
+                f"{base}/api/gpu/recenter",
+                data=json.dumps({
+                    "lat": 37.3,
+                    "lon": 138.6,
+                    "alt": 1200.0,
+                    "skip_detail_ortho": True,
+                    "background": True,
+                }).encode(),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            res = json.loads(urllib.request.urlopen(req).read())
+            assert res == {"stale": True}
+            assert mgr._gpu_cache["_standalone"].scene_id == "manual_pkg"
+    finally:
+        mgr.close()
+        srv.shutdown()
+        srv.server_close()
+
+
+
+def test_google_maps_url_parser_and_resolve_endpoint(tmp_path):
+    """Verify Google Maps/Earth URL parser (JS) and SSRF-safe /api/resolve_url endpoint."""
+    import json
+    import shutil
+    import subprocess
+    import threading
+    import urllib.error
+    import urllib.parse
+    import urllib.request
+    from http.server import ThreadingHTTPServer
+    from pathlib import Path
+    from unittest.mock import patch
+
+    from dem_renderer.scene_manager import SceneManager
+    from dem_renderer.viewer_server import _is_allowed_gmaps_url, make_manager_handler
+
+    # 1. Domain allowlist / SSRF guard
+    assert _is_allowed_gmaps_url("https://maps.app.goo.gl/abc123") is True
+    assert _is_allowed_gmaps_url("https://www.google.com/maps/@23.29,121.03,265a,35y,334.29h,77.18t/data=!3m1!1e3") is True
+    assert _is_allowed_gmaps_url("https://earth.google.com/web/@23.47,120.95,3952a,4500d,35y,180h,70t,0r") is True
+    assert _is_allowed_gmaps_url("http://127.0.0.1:8000/secret") is False
+    assert _is_allowed_gmaps_url("https://evil.com/@23.29,121.03,265a") is False
+    assert _is_allowed_gmaps_url("file:///etc/passwd") is False
+    assert _is_allowed_gmaps_url("https://user:pass@maps.google.com/maps") is False
+
+    # 2. HTTP /api/resolve_url endpoint
+    root = Path(__file__).resolve().parents[1]
+    mgr = SceneManager(output_dir=tmp_path / "out", project_root=root, points_paths=[])
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), make_manager_handler(mgr))
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+        # Non-Google URL rejected with 400
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
+            urllib.request.urlopen(f"{base}/api/resolve_url?url={urllib.parse.quote('http://127.0.0.1:8080/x')}")
+        assert exc_info.value.code == 400
+
+        # Allowlisted short URL resolved via _resolve_google_maps_url
+        sample_full = "https://www.google.com/maps/@23.2908128,121.0344785,265a,35y,334.29h,77.18t/data=!3m1!1e3"
+        with patch("dem_renderer.viewer_server._resolve_google_maps_url", return_value=sample_full):
+            resp = urllib.request.urlopen(f"{base}/api/resolve_url?url={urllib.parse.quote('https://maps.app.goo.gl/test123')}")
+            data = json.loads(resp.read())
+            assert data["resolved_url"] == sample_full
+    finally:
+        mgr.close()
+        srv.shutdown()
+        srv.server_close()
+
+    # 3. Verify frontend parseGoogleMapsCameraUrl & buildGoogleMaps3DUrl via Node
+    if shutil.which("node"):
+        app_js = (root / "src" / "dem_renderer" / "viewer_static" / "app.js").read_text(encoding="utf-8")
+        start = app_js.index("function derivePinholeVfov(")
+        end = app_js.index("const cameraStore = (() => {")
+        snippet = app_js[start:end].replace("window.", "globalThis.")
+        script = snippet + """
+const assert = (cond, msg) => { if (!cond) throw new Error("ASSERT FAILED: " + msg); };
+const near = (a, b, tol, msg) => assert(Math.abs(a - b) <= tol, `${msg}: ${a} vs ${b}`);
+
+// Google Maps 3D Globe URL (Jiaming Lake / Sancha Mountain)
+const g3d = parseGoogleMapsCameraUrl(
+  "https://www.google.com/maps/@23.2908128,121.0344785,265a,35y,334.29h,77.18t/data=!3m1!1e3?entry=ttu",
+  16 / 9
+);
+assert(g3d && g3d.kind === "Google Maps 3D", "kind 3D");
+near(g3d.patch.lat, 23.2908128, 1e-6, "lat");
+near(g3d.patch.lon, 121.0344785, 1e-6, "lon");
+assert(g3d.patch.alt === 265 && g3d.patch.altMode === "agl", "alt agl");
+near(g3d.patch.az, 334.3, 0.1, "az");
+near(g3d.patch.el, -12.8, 0.1, "el");
+near(g3d.patch.hfov, 58.5, 0.2, "hfov 16:9 from 35y");
+near(derivePinholeVfov(g3d.patch.hfov, 1920, 1080), 35.0, 0.2, "round-trip vfov");
+
+// Google Maps Street View (3a + !1e1 -> 2m AGL)
+const sv = parseGoogleMapsCameraUrl(
+  "https://www.google.com/maps/@23.4700,120.9573,3a,75y,180h,95t/data=!3m6!1e1",
+  16 / 9
+);
+assert(sv && sv.kind === "Google Maps 街景", "kind SV");
+assert(sv.patch.alt === 2 && sv.patch.altMode === "agl", "sv alt");
+near(sv.patch.el, 5.0, 0.1, "sv el +5");
+
+// Google Earth Web 3D (target + slant distance back-projection to camera MSL)
+const ge = parseGoogleMapsCameraUrl(
+  "https://earth.google.com/web/@23.4700,120.9573,3952a,1000d,35y,0h,60t,0r",
+  16 / 9
+);
+assert(ge && ge.kind === "Google Earth 3D", "kind GE");
+assert(ge.patch.altMode === "msl", "ge msl");
+// Looking North (h=0) with tilt=60: camera is south by 1000*sin(60)=866m and higher by 1000*cos(60)=500m
+assert(ge.patch.lat < 23.4700, "ge cam south of target");
+near(ge.patch.alt, 4452, 2, "ge cam alt msl");
+near(ge.patch.el, -30.0, 0.1, "ge el");
+
+// 2D zoom & plain coords
+const g2d = parseGoogleMapsCameraUrl("https://www.google.com/maps/@24.3834,121.2317,15z", 16 / 9);
+assert(g2d && g2d.patch.altMode === "agl" && g2d.patch.az === undefined, "2d keeps az");
+const rawC = parseGoogleMapsCameraUrl("24.3834, 121.2317", 16 / 9);
+assert(rawC && Math.abs(rawC.patch.lat - 24.3834) < 1e-6, "plain coords");
+
+// Reverse export -> 3D URL round-trip
+const exported = buildGoogleMaps3DUrl({ lat: 23.290813, lon: 121.034479, alt: 265, altMode: "agl", az: 334.3, el: -12.8, vfov: 35.0 });
+const reparsed = parseGoogleMapsCameraUrl(exported, 16 / 9);
+assert(reparsed && reparsed.kind === "Google Maps 3D", "roundtrip kind");
+near(reparsed.patch.az, 334.3, 0.1, "roundtrip az");
+near(reparsed.patch.el, -12.8, 0.1, "roundtrip el");
+console.log("GMAPS_JS_OK");
+"""
+        proc = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True)
+        assert "GMAPS_JS_OK" in proc.stdout
 
 
 

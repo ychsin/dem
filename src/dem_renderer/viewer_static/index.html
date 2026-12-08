@@ -148,6 +148,18 @@
     font-size: 11px; color: #fde68a;
   }
   .cam-diverge.show { display: flex; }
+  .cam-gmaps-row { display: flex; gap: 4px; margin-bottom: 6px; }
+  .cam-gmaps-row input {
+    flex: 1; min-width: 0; background: #1e293b; color: #f8fafc;
+    border: 1px solid #334155; border-radius: 4px; padding: 4px 6px; font-size: 11px;
+  }
+  .cam-gmaps-row input:focus { outline: none; border-color: #38bdf8; background: #0b1324; }
+  .cam-gmaps-row button { flex: none; padding: 4px 8px; font-size: 11px; }
+  .cam-gmaps-msg {
+    font-size: 11px; color: #7dd3fc; margin: -2px 0 6px; line-height: 1.35; display: none;
+  }
+  .cam-gmaps-msg.show { display: block; }
+  .cam-gmaps-msg.err { color: #fca5a5; }
   .cam-actions { display: flex; gap: 6px; margin-top: 8px; flex-wrap: wrap; }
   .cam-actions button { flex: 1; min-width: 110px; }
   details.sys-details { margin-top: 8px; border-top: 1px solid #1e293b; padding-top: 6px; }
@@ -307,6 +319,11 @@
         <span>相機已移離目前靜態圖</span>
         <button type="button" id="btnRestoreSceneCam" class="sm">↺ 復原</button>
       </div>
+      <div class="cam-gmaps-row">
+        <input id="camGmapsUrl" type="text" placeholder="貼上 Google Maps / Earth 網址或座標..." autocomplete="off" spellcheck="false">
+        <button type="button" id="btnImportGmaps" class="sm" title="自動解析 Google Maps 3D / 街景 / Google Earth 網址並套用至攝影機">🔗 匯入</button>
+      </div>
+      <div class="cam-gmaps-msg" id="camGmapsMsg"></div>
       <div class="cam-grid" id="camControlGrid">
         <label class="cam-field">
           <span class="lbl">緯度 (Lat)</span>

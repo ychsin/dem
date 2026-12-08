@@ -393,7 +393,7 @@ class OrthoVirtualTexture {
 
     const needed = new Map();
     const MERC_WORLD = 40075016.68557849;
-    const maxRayT = Math.min(150000.0, Math.hypot(b.x1 - b.x0, b.y1 - b.y0));
+    const maxRayT = Math.min(260000.0, Math.hypot(b.x1 - b.x0, b.y1 - b.y0));
     const cols = 22, rows = 14;
 
     for (let ry = 0; ry < rows; ry++) {
@@ -416,7 +416,7 @@ class OrthoVirtualTexture {
         }
 
         let t = 80.0, hit = false, hitX = roX, hitY = roY, hitT = t;
-        for (let s = 0; s < 48 && t < maxRayT; s++) {
+        for (let s = 0; s < 96 && t < maxRayT; s++) {
           const px = roX + dx * t, py = roY + dy * t;
           if (px < b.x0 || px > b.x1 || py < b.y0 || py > b.y1) {
             if (t > 5000.0) break;
@@ -427,7 +427,7 @@ class OrthoVirtualTexture {
           const hCurved = hRaw - (px * px + py * py) / (2.0 * rEff);
           const diff = (roZ + dz * t) - hCurved;
           if (diff <= 0.0) { hit = true; hitX = px; hitY = py; hitT = t; break; }
-          t += Math.max(80.0, Math.min(2600.0, diff * 0.45 + t * 0.06));
+          t += Math.max(80.0, Math.min(3600.0, diff * 0.45 + t * 0.06));
         }
         if (!hit) continue;
 

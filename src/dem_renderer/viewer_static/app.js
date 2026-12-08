@@ -641,6 +641,135 @@ function derivePinholeVfov(hfovDeg, outW, outH) {
   return Number(Math.max(5, Math.min(170, 2.0 * Math.atan(Math.tan(halfH) / aspect) * (180.0 / Math.PI))).toFixed(1));
 }
 
+function derivePinholeHfovFromVfov(vfovDeg, aspect = 16 / 9) {
+  const safeAspect = Number.isFinite(aspect) && aspect > 0.1 ? aspect : (16 / 9);
+  const halfV = Math.max(2, Math.min(84, Number(vfovDeg) * 0.5)) * (Math.PI / 180.0);
+  return Number(Math.max(5, Math.min(170, 2.0 * Math.atan(Math.tan(halfV) * safeAspect) * (180.0 / Math.PI))).toFixed(1));
+}
+
+function _parseGoogleEarth3DUrl(text, aspectRatio) {
+  const geMatch = text.match(
+    /@(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)a,(\d+(?:\.\d+)?)d,(\d+(?:\.\d+)?)y,(-?\d+(?:\.\d+)?)h,(-?\d+(?:\.\d+)?)t(?:,(-?\d+(?:\.\d+)?)r)?/i
+  );
+  if (!geMatch) return null;
+  const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+  const tgtLat = parseFloat(geMatch[1]), tgtLon = parseFloat(geMatch[2]);
+  const tgtAltMsl = parseFloat(geMatch[3]), distM = parseFloat(geMatch[4]);
+  const vfov = clamp(parseFloat(geMatch[5]), 5, 150);
+  const heading = parseFloat(geMatch[6]), tilt = clamp(parseFloat(geMatch[7]), 0, 89.9);
+  if (!(tgtLat >= -90 && tgtLat <= 90 && tgtLon >= -180 && tgtLon <= 180 && Number.isFinite(tgtAltMsl) && Number.isFinite(distM))) return null;
+  const tiltRad = (tilt * Math.PI) / 180.0, azRad = (heading * Math.PI) / 180.0;
+  const horizBack = distM * Math.sin(tiltRad), dz = distM * Math.cos(tiltRad);
+  const dN = -horizBack * Math.cos(azRad), dE = -horizBack * Math.sin(azRad);
+  const cosLat = Math.max(0.05, Math.cos((tgtLat * Math.PI) / 180.0));
+  const camLat = clamp(tgtLat + dN / 111132.95, -89.9999, 89.9999);
+  const camLon = tgtLon + dE / (111412.84 * cosLat);
+  const camAltMsl = Math.round(tgtAltMsl + dz);
+  const az = Number((((heading % 360) + 360) % 360).toFixed(1));
+  const el = Number(clamp(tilt - 90.0, -89.9, 89.9).toFixed(1));
+  const hfov = derivePinholeHfovFromVfov(vfov, aspectRatio);
+  return {
+    kind: "Google Earth 3D",
+    patch: { lat: camLat, lon: camLon, alt: camAltMsl, altMode: "msl", az, el, hfov, proj: "pinhole" },
+    summary: `Google Earth 3D · ${camLat.toFixed(5)}, ${camLon.toFixed(5)} · ${camAltMsl}m MSL · 方位 ${az}° · 仰角 ${el}° · HFOV ${hfov}°`,
+  };
+}
+
+function buildGoogleMaps3DUrl(st, liveAglM = null) {
+  if (!st || !Number.isFinite(st.lat) || !Number.isFinite(st.lon)) return "https://www.google.com/maps";
+  const agl = st.altMode === "agl" ? st.alt : (Number.isFinite(liveAglM) ? liveAglM : 120);
+  const a = Math.max(10, Math.round(agl));
+  const y = Math.max(15, Math.min(100, Number(st.vfov || 35))).toFixed(1);
+  const h = ((((Number(st.az) || 0) % 360) + 360) % 360).toFixed(2);
+  const t = Math.max(0, Math.min(90, (Number(st.el) || 0) + 90)).toFixed(2);
+  return `https://www.google.com/maps/@${st.lat.toFixed(6)},${st.lon.toFixed(6)},${a}a,${y}y,${h}h,${t}t/data=!3m1!1e3`;
+}
+
+function parseGoogleMapsCameraUrl(rawInput, aspectRatio = 16 / 9) {
+  const raw = String(rawInput || "").trim();
+  if (!raw) return null;
+  const urlMatch = raw.match(/https?:\/\/\S+/i);
+  const text = urlMatch ? urlMatch[0] : raw;
+  const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+  const normAz = (deg) => Number((((Number(deg) % 360) + 360) % 360).toFixed(1));
+  const validLatLon = (la, lo) => Number.isFinite(la) && Number.isFinite(lo) && la >= -90 && la <= 90 && lo >= -180 && lo <= 180;
+
+  const ge = _parseGoogleEarth3DUrl(text, aspectRatio);
+  if (ge) return ge;
+
+  const atMatch = text.match(/@(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?),([^/?#]+)/);
+  if (atMatch) {
+    const lat = parseFloat(atMatch[1]), lon = parseFloat(atMatch[2]);
+    if (validLatLon(lat, lon)) {
+      const tokens = {};
+      for (const seg of atMatch[3].split(",")) {
+        const m = seg.trim().match(/^(-?\d+(?:\.\d+)?)([a-z])$/i);
+        if (m) tokens[m[2].toLowerCase()] = parseFloat(m[1]);
+      }
+      if (tokens.a != null && Number.isFinite(tokens.a)) {
+        const isStreetView =
+          Math.abs(tokens.a - 3.0) < 0.01 &&
+          (/!1e1(?:[!/?#]|$)/.test(text) || (tokens.t != null && tokens.t > 90.05) || (tokens.y != null && tokens.y >= 60));
+        if (isStreetView) {
+          const az = normAz(tokens.h != null ? tokens.h : 0);
+          const el = Number(clamp((tokens.t != null ? tokens.t : 90) - 90.0, -89.9, 89.9).toFixed(1));
+          const hfov = Number(clamp(tokens.y != null ? tokens.y : 75, 15, 130).toFixed(1));
+          return {
+            kind: "Google Maps 街景",
+            patch: { lat, lon, alt: 2, altMode: "agl", az, el, hfov, proj: "pinhole" },
+            summary: `Google Maps 街景 · ${lat.toFixed(5)}, ${lon.toFixed(5)} · 2m AGL · 方位 ${az}° · 仰角 ${el}° · HFOV ${hfov}°`,
+          };
+        }
+        const alt = Math.max(2, Math.round(tokens.a));
+        const az = normAz(tokens.h != null ? tokens.h : 0);
+        const el = Number(clamp((tokens.t != null ? tokens.t : 0) - 90.0, -89.9, 89.9).toFixed(1));
+        const vfov = clamp(tokens.y != null ? tokens.y : 35, 5, 150);
+        const hfov = derivePinholeHfovFromVfov(vfov, aspectRatio);
+        return {
+          kind: "Google Maps 3D",
+          patch: { lat, lon, alt, altMode: "agl", az, el, hfov, proj: "pinhole" },
+          summary: `Google Maps 3D · ${lat.toFixed(5)}, ${lon.toFixed(5)} · ${alt}m AGL · 方位 ${az}° · 仰角 ${el}° · HFOV ${hfov}°`,
+        };
+      }
+      if (tokens.m != null && Number.isFinite(tokens.m)) {
+        const alt = Math.round(clamp(tokens.m, 30, 30000));
+        return {
+          kind: "Google Maps 2D 衛星",
+          patch: { lat, lon, alt, altMode: "agl", az: 0, el: -65, proj: "pinhole" },
+          summary: `Google Maps 衛星 · ${lat.toFixed(5)}, ${lon.toFixed(5)} · ${alt}m AGL · 俯角 -65°`,
+        };
+      }
+      if (tokens.z != null && Number.isFinite(tokens.z)) {
+        const alt = Math.round(clamp((40075016 * Math.cos((lat * Math.PI) / 180.0)) / Math.pow(2, tokens.z + 1), 80, 15000));
+        return {
+          kind: "Google Maps 2D 地圖",
+          patch: { lat, lon, alt, altMode: "agl" },
+          summary: `Google Maps 地圖 · ${lat.toFixed(5)}, ${lon.toFixed(5)} · 約 ${alt}m AGL（保留目前方位與仰角）`,
+        };
+      }
+    }
+  }
+
+  const fallbackMatch =
+    text.match(/!3d(-?\d+(?:\.\d+)?)!4d(-?\d+(?:\.\d+)?)/) ||
+    text.match(/[?&](?:q|ll|center)=(-?\d+(?:\.\d+)?)(?:,|%2C|\+|\s)+(-?\d+(?:\.\d+)?)/i) ||
+    raw.match(/^\s*(-?\d+(?:\.\d+)?)\s*[,，\s]\s*(-?\d+(?:\.\d+)?)\s*$/);
+  if (fallbackMatch) {
+    const lat = parseFloat(fallbackMatch[1]), lon = parseFloat(fallbackMatch[2]);
+    if (validLatLon(lat, lon)) {
+      return {
+        kind: "座標匯入",
+        patch: { lat, lon, alt: 300, altMode: "agl" },
+        summary: `座標匯入 · ${lat.toFixed(5)}, ${lon.toFixed(5)} · 300m AGL`,
+      };
+    }
+  }
+  return null;
+}
+
+window.parseGoogleMapsCameraUrl = parseGoogleMapsCameraUrl;
+window.buildGoogleMaps3DUrl = buildGoogleMaps3DUrl;
+
 const cameraStore = (() => {
   let defaultRangeM = 75000;
   let sceneOrigin = null;
@@ -754,6 +883,8 @@ function setInputValIfAllowed(id, val, skipFocused) {
   if (el.value !== s) el.value = s;
 }
 
+let lastGpuAglM = null;
+
 function syncCameraPanelFromStore(skipIfEditing = false) {
   const grid = document.getElementById("camControlGrid");
   if (skipIfEditing && grid && grid.contains(document.activeElement)) return;
@@ -772,8 +903,8 @@ function syncCameraPanelFromStore(skipIfEditing = false) {
   if (vHint) vHint.textContent = `V ${st.vfov}°`;
   const mapLink = document.getElementById("camMapsLink");
   if (mapLink) {
-    mapLink.href = `https://www.google.com/maps?q=${st.lat.toFixed(5)},${st.lon.toFixed(5)}`;
-    mapLink.title = `在 Google 地圖開啟 (${st.lat.toFixed(5)}, ${st.lon.toFixed(5)})`;
+    mapLink.href = buildGoogleMaps3DUrl(st, isGpuMode ? lastGpuAglM : null);
+    mapLink.title = `在 Google Maps 3D 開啟目前視角 (${st.lat.toFixed(5)}, ${st.lon.toFixed(5)}, 方位 ${st.az.toFixed(1)}°)`;
   }
 }
 
@@ -968,6 +1099,77 @@ if (camPresetSelect) {
     if (isGpuMode) await setViewMode("gpu", cameraStore.get());
   };
 }
+
+const camGmapsUrl = document.getElementById("camGmapsUrl");
+const btnImportGmaps = document.getElementById("btnImportGmaps");
+const camGmapsMsg = document.getElementById("camGmapsMsg");
+
+function setGmapsMsg(text, isErr = false) {
+  if (!camGmapsMsg) return;
+  camGmapsMsg.textContent = text || "";
+  camGmapsMsg.classList.toggle("show", Boolean(text));
+  camGmapsMsg.classList.toggle("err", Boolean(isErr));
+}
+
+async function importGoogleMapsUrl(rawText) {
+  const input = String(rawText != null ? rawText : (camGmapsUrl?.value || "")).trim();
+  if (!input) {
+    setGmapsMsg("請貼上 Google Maps / Earth 網址或經緯度座標", true);
+    return;
+  }
+  const stNow = cameraStore.get();
+  const aspect = Math.max(0.1, (stNow.outWidth || 1920) / Math.max(1, stNow.outHeight || 1080));
+  let targetText = input;
+
+  // Resolve short share links (maps.app.goo.gl / goo.gl/maps) via server-side allowlisted redirect follower
+  const shortMatch = input.match(/https?:\/\/(?:maps\.app\.goo\.gl|goo\.gl)\/\S+/i);
+  if (shortMatch) {
+    setGmapsMsg("展開短網址中...", false);
+    if (btnImportGmaps) btnImportGmaps.disabled = true;
+    try {
+      const resp = await fetch(`/api/resolve_url?url=${encodeURIComponent(shortMatch[0])}`);
+      const data = await resp.json();
+      if (!resp.ok || !data.resolved_url) {
+        throw new Error(data.error || `HTTP ${resp.status}`);
+      }
+      targetText = data.resolved_url;
+    } catch (err) {
+      setGmapsMsg(`短網址展開失敗：${err.message}`, true);
+      if (btnImportGmaps) btnImportGmaps.disabled = false;
+      return;
+    } finally {
+      if (btnImportGmaps) btnImportGmaps.disabled = false;
+    }
+  }
+
+  const parsed = parseGoogleMapsCameraUrl(targetText, aspect);
+  if (!parsed) {
+    setGmapsMsg("無法辨識網址中的視角或座標，請確認為 Google Maps / Earth 連結", true);
+    return;
+  }
+  cameraStore.set({ ...parsed.patch, suggestedName: "" }, { source: "gmaps-import" });
+  setGmapsMsg(`✓ 已匯入 ${parsed.summary}`, false);
+  flashCameraCard();
+  await setViewMode("gpu", cameraStore.get());
+}
+
+if (btnImportGmaps) {
+  btnImportGmaps.onclick = () => importGoogleMapsUrl();
+}
+if (camGmapsUrl) {
+  camGmapsUrl.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      importGoogleMapsUrl();
+    }
+  });
+  camGmapsUrl.addEventListener("paste", (e) => {
+    const pasted = (e.clipboardData || window.clipboardData)?.getData("text") || "";
+    if (/https?:\/\/(?:maps\.app\.goo\.gl|goo\.gl|(?:www\.|maps\.)?google\.[^/\s]+\/maps|earth\.google\.com)/i.test(pasted)) {
+      setTimeout(() => importGoogleMapsUrl(pasted), 0);
+    }
+  });
+}
 const btnFlyToSelected = document.getElementById("btnFlyToSelected");
 if (btnFlyToSelected) {
   btnFlyToSelected.onclick = async () => {
@@ -1004,6 +1206,7 @@ function renderCpuMetaBox() {
 
 window.updateGpuMetaBox = function (st) {
   if (!isGpuMode || !st) return;
+  lastGpuAglM = Number.isFinite(st.agl) ? st.agl : null;
   cameraStore.set({
     lat: st.lat, lon: st.lon, alt: st.alt, altMode: "msl",
     az: st.az, el: st.el, hfov: st.hfov, vfov: st.vfov,

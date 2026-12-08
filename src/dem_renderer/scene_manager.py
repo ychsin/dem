@@ -216,6 +216,7 @@ class SceneManager:
         self._gpu_patches: Dict[str, Dict[str, bytes]] = {}
         self._gpu_patch_order: List[str] = []
         self._gpu_patch_seq = 0
+        self._gpu_recenter_seq = 0
 
         if initial_scene_file and initial_scene_file.exists():
             self._load_npz_path(initial_scene_file.resolve())
@@ -299,9 +300,13 @@ class SceneManager:
         radius_m: Optional[float] = None,
         haze_density: Optional[float] = None,
         scene_id: Optional[str] = None,
+        skip_detail_ortho: bool = False,
+        save_cache: bool = True,
     ) -> Optional[Any]:
         """Dynamically re-center GPU terrain around arbitrary camera coordinates & render settings."""
         with self._lock:
+            self._gpu_recenter_seq += 1
+            my_seq = self._gpu_recenter_seq
             reg = self.registry
             act = self._active
             target_id = scene_id or (act.scene_id if act else "_standalone")
@@ -313,46 +318,56 @@ class SceneManager:
             else:
                 base_meta = {}
 
-            cam = dict(base_meta.get("camera", {}))
-            cam["lat"] = float(lat)
-            cam["lon"] = float(lon)
-            cam["altitude_msl_m"] = float(alt_m)
-            base_meta["camera"] = cam
+        cam = dict(base_meta.get("camera", {}))
+        cam["lat"] = float(lat)
+        cam["lon"] = float(lon)
+        cam["altitude_msl_m"] = float(alt_m)
+        base_meta["camera"] = cam
 
-            render = dict(base_meta.get("render", {}))
-            if haze_density is not None:
-                render["haze_density"] = max(0.0, float(haze_density))
-            base_meta["render"] = render
+        render = dict(base_meta.get("render", {}))
+        if haze_density is not None:
+            render["haze_density"] = max(0.0, float(haze_density))
+        base_meta["render"] = render
 
-            eff_radius: Optional[float] = None
-            if radius_m is not None:
-                eff_radius = max(15_000.0, min(150_000.0, float(radius_m)))
+        eff_radius: Optional[float] = None
+        if radius_m is not None:
+            eff_radius = max(15_000.0, min(200_000.0, float(radius_m)))
 
-            r_tag = f"_r{int(round(eff_radius))}" if eff_radius is not None else ""
-            recenter_id = f"{target_id}_lat{lat:.4f}_lon{lon:.4f}{r_tag}"
-            from dem_renderer.gpu_terrain import build_gpu_terrain
-            pkg = build_gpu_terrain(
-                scene_id=recenter_id,
-                meta=base_meta,
-                registry=reg,
-                cache_dir=self.output_dir,
-                radius_m=eff_radius,
-            )
-            if haze_density is not None:
-                pkg.shading_meta["haze_density"] = max(0.0, float(haze_density))
+        r_tag = f"_r{int(round(eff_radius))}" if eff_radius is not None else ""
+        recenter_id = f"{target_id}_lat{lat:.4f}_lon{lon:.4f}{r_tag}"
+        from dem_renderer.gpu_terrain import build_gpu_terrain
+        build_kwargs: Dict[str, Any] = {
+            "scene_id": recenter_id,
+            "meta": base_meta,
+            "registry": reg,
+            "cache_dir": self.output_dir if save_cache else None,
+            "radius_m": eff_radius,
+        }
+        if skip_detail_ortho:
+            build_kwargs["skip_detail_ortho"] = True
+        if not save_cache:
+            build_kwargs["save_cache"] = False
 
-            if str(alt_mode).lower() == "agl":
-                if pkg.near_height_f32 is not None and pkg.near_height_f32.size > 0:
-                    nh, nw = pkg.near_height_f32.shape
-                    ground = float(pkg.near_height_f32[nh // 2, nw // 2])
-                else:
-                    fh, fw = pkg.height_f32.shape
-                    ground = float(pkg.height_f32[fh // 2, fw // 2])
-                resolved_msl = ground + float(alt_m)
-                pkg.alt0 = resolved_msl
-                pkg.cam_z_enu = resolved_msl
-                pkg.camera_meta["altitude_msl_m"] = resolved_msl
+        # Build outside self._lock so concurrent tile/status/asset requests remain non-blocking
+        pkg = build_gpu_terrain(**build_kwargs)
+        if haze_density is not None:
+            pkg.shading_meta["haze_density"] = max(0.0, float(haze_density))
 
+        if str(alt_mode).lower() == "agl":
+            if pkg.near_height_f32 is not None and pkg.near_height_f32.size > 0:
+                nh, nw = pkg.near_height_f32.shape
+                ground = float(pkg.near_height_f32[nh // 2, nw // 2])
+            else:
+                fh, fw = pkg.height_f32.shape
+                ground = float(pkg.height_f32[fh // 2, fw // 2])
+            resolved_msl = ground + float(alt_m)
+            pkg.alt0 = resolved_msl
+            pkg.cam_z_enu = resolved_msl
+            pkg.camera_meta["altitude_msl_m"] = resolved_msl
+
+        with self._lock:
+            if my_seq != self._gpu_recenter_seq:
+                return None
             self._gpu_cache[target_id] = pkg
             self._gpu_cache["_standalone"] = pkg
             self._gpu_cache[recenter_id] = pkg

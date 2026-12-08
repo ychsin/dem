@@ -49,6 +49,12 @@ class GPUViewer {
     this.autoStreamEnabled = true;
     this.isStreamingPatch = false;
     this.streamStatusText = "";
+    this.isAutoRecentering = false;
+    this._recenterEpoch = 0;
+    this._lastAutoRecenterCheckTime = 0;
+    this._lastAutoRecenterDoneTime = 0;
+    this._lastAutoRecenterFailTime = 0;
+    this._autoRecenterStatusText = "";
     this._lastCamMoveTime = 0;
     this._lastStreamCheckTime = 0;
     this._lastStreamFailureTime = 0;
@@ -419,7 +425,7 @@ class GPUViewer {
 
           // Clearance-adaptive Lipschitz stepping: leap across valleys, cap minStep <= 35m so sharp far peaks never tunnel
           float minStep = min(35.0, max(2.5, t * u_min_step_factor));
-          float maxStep = clamp(t * u_step_factor, 80.0, 1200.0);
+          float maxStep = clamp(t * u_step_factor, 80.0, 1800.0);
           float safeStep = hDiff / closeRate;
           float stepSize = clamp(safeStep, minStep, maxStep);
           t = min(t + stepSize, tExit);
@@ -988,6 +994,7 @@ class GPUViewer {
       this.vt.update(this, now, false);
     }
     this.maybeStreamNearPatches(now);
+    this.maybeAutoRecenter(now);
 
     const wasDirty = this.needsRender;
     if (wasDirty) {
@@ -1031,9 +1038,11 @@ class GPUViewer {
     if (keepAwake) {
       this._rafId = requestAnimationFrame(() => this.renderLoop());
     } else {
-      // One last check after camera has settled for >= 500ms so debounced patch stream fires cleanly
+      // One last check after camera has settled for >= 500ms so debounced patch stream / auto-recenter fires cleanly
       this._lastStreamCheckTime = 0;
+      this._lastAutoRecenterCheckTime = 0;
       this.maybeStreamNearPatches(now);
+      this.maybeAutoRecenter(now);
       this.isIdle = true;
       this.updateHUD();
       this.notifyMetaBox(true);
@@ -1095,7 +1104,7 @@ class GPUViewer {
   }
 
   maybeStreamNearPatches(now) {
-    if (!this.autoStreamEnabled || this.isLoadingTerrain || this.isStreamingPatch || this.isDragging) return;
+    if (!this.autoStreamEnabled || this.isLoadingTerrain || this.isAutoRecentering || this.isStreamingPatch || this.isDragging) return;
     if (!this.meta || !this.meta.bounds) return;
     if (now - this._lastStreamFailureTime < 4000) return;
     if (now - this._lastStreamCheckTime < 250) return;
@@ -1409,10 +1418,11 @@ class GPUViewer {
     const vtBadge = vtStats
       ? `<span style="color:${vtPending > 0 ? "#7dd3fc" : "#94a3b8"};font-size:11px;padding:1px 5px;background:rgba(15,23,42,0.75);border:1px solid ${vtPending > 0 ? "#0284c7" : "#334155"};border-radius:4px;" title="GPU 多圖磚虛擬貼圖 LRU 顯存池（已駐留圖磚 / 槽位上限）">🗺️ ${vtStats.loaded}/${vtStats.capacity}${vtPending > 0 ? ` (+${vtPending})` : ""}</span>`
       : "";
+    const bgStatus = this._autoRecenterStatusText || this.streamStatusText;
     const busyBadge = this.loadingBanner
       ? `<span style="color:#fbbf24;font-weight:700;padding:1px 6px;background:rgba(120,53,15,0.55);border:1px solid #f59e0b;border-radius:4px;">${this.loadingBanner}</span>`
-      : (this.streamStatusText
-        ? `<span style="color:#7dd3fc;font-weight:600;padding:1px 6px;background:rgba(12,74,110,0.55);border:1px solid #38bdf8;border-radius:4px;font-size:11px;">${this.streamStatusText}</span>`
+      : (bgStatus
+        ? `<span style="color:#7dd3fc;font-weight:600;padding:1px 6px;background:rgba(12,74,110,0.55);border:1px solid #38bdf8;border-radius:4px;font-size:11px;">${bgStatus}</span>`
         : "");
 
     const statusLabel = this.isIdle
@@ -1432,7 +1442,7 @@ class GPUViewer {
         <option value="nlsc"${ts === "nlsc" ? " selected" : ""}>圖資: 台灣 NLSC</option>
         <option value="gsi"${ts === "gsi" ? " selected" : ""}>圖資: 日本 GSI</option>
       </select>
-      <button id="btnGpuAutoStream" style="padding:2px 6px;font-size:11px;background:${this.autoStreamEnabled ? "#1e3a5f" : "#1e293b"};color:${this.autoStreamEnabled ? "#7dd3fc" : "#94a3b8"};border:1px solid ${this.autoStreamEnabled ? "#38bdf8" : "#475569"};border-radius:4px;cursor:pointer;font-weight:600;" title="飛行途中自動在背景串流高解析多層航照圖磚與 20m 近景 DEM">🛰️ 自動圖磚: ${this.autoStreamEnabled ? "開" : "關"}</button>
+      <button id="btnGpuAutoStream" style="padding:2px 6px;font-size:11px;background:${this.autoStreamEnabled ? "#1e3a5f" : "#1e293b"};color:${this.autoStreamEnabled ? "#7dd3fc" : "#94a3b8"};border:1px solid ${this.autoStreamEnabled ? "#38bdf8" : "#475569"};border-radius:4px;cursor:pointer;font-weight:600;" title="飛行途中自動在背景串流高解析航照圖磚、20m 近景 DEM，並於接近邊界時自動無縫擴展遠景 DEM">🛰️ 自動圖磚: ${this.autoStreamEnabled ? "開" : "關"}</button>
       <button id="btnGpuRecenter" ${this.isLoadingTerrain ? "disabled" : ""} style="padding:2px 8px;font-size:11px;background:${recenterBg};color:#fff;border:1px solid ${recenterBorder};border-radius:4px;cursor:${this.isLoadingTerrain ? "wait" : "pointer"};font-weight:700;" title="${nearFarEdge ? `已飛行距原點 ${(distFromOrigin / 1000).toFixed(1)} km，建議置中更新完整 ±${radiusKm}km 遠景地形` : `以目前相機飛行位置為新中心，重新下載周圍 ±${radiusKm}km DEM 與高解析貼圖`}">📍 置中更新</button>
       ${vtBadge}
       ${busyBadge}
@@ -1475,8 +1485,12 @@ class GPUViewer {
         e.stopPropagation();
         this.autoStreamEnabled = !this.autoStreamEnabled;
         this._lastStreamCheckTime = 0;
+        this._lastAutoRecenterCheckTime = 0;
         if (this.autoStreamEnabled && this.vt && this.vt.ready) {
           this.vt.update(this, performance.now(), true);
+        }
+        if (this.autoStreamEnabled) {
+          this.maybeAutoRecenter(performance.now());
         }
         this.updateHUD();
       };
@@ -1491,14 +1505,12 @@ class GPUViewer {
     }
   }
 
-  getCurrentViewParams() {
-    if (!this.meta) return null;
-    const origin = this.meta.enu_origin || { lat: 23.5, lon: 121.0, alt_msl: 1000.0 };
+  enuToGeodetic(e, n, zMsl, originOverride = null) {
+    const origin = originOverride || this.meta?.enu_origin || { lat: 23.5, lon: 121.0, alt_msl: 1000.0 };
     const lat0Deg = origin.lat;
     const lon0Deg = origin.lon;
-    const alt0 = origin.alt_msl;
+    const alt0 = origin.alt_msl ?? 0.0;
 
-    // Convert local ENU camPos (dx=East, dy=North, dz=Up) to WGS84 Geodetic
     const a = 6378137.0;
     const b = 6356752.314245;
     const e2 = 0.00669437999014;
@@ -1514,10 +1526,7 @@ class GPUViewer {
     const y0 = (n0 + alt0) * c0 * so0;
     const z0 = (n0 * (1.0 - e2) + alt0) * s0;
 
-    const e = this.camPos[0];
-    const n = this.camPos[1];
-    const u = this.camPos[2] - alt0;
-
+    const u = zMsl - alt0;
     const dx = -so0 * e - s0 * co0 * n + c0 * co0 * u;
     const dy =  co0 * e - s0 * so0 * n + c0 * so0 * u;
     const dz =  c0 * n + s0 * u;
@@ -1537,9 +1546,42 @@ class GPUViewer {
       const hi = Math.abs(cl) > 1e-10 ? p / cl - ni : Math.abs(z) / Math.abs(sl) - ni * (1.0 - e2);
       lat = Math.atan2(z, p * (1.0 - e2 * ni / (ni + hi)));
     }
+    return { lat: lat * (180.0 / Math.PI), lon: lon * (180.0 / Math.PI) };
+  }
 
-    const curLat = lat * (180.0 / Math.PI);
-    const curLon = lon * (180.0 / Math.PI);
+  geodeticToEnu(latDeg, lonDeg, zMsl, origin) {
+    const a = 6378137.0;
+    const e2 = 0.00669437999014;
+    const phi0 = origin.lat * (Math.PI / 180.0);
+    const lam0 = origin.lon * (Math.PI / 180.0);
+    const alt0 = origin.alt_msl ?? 0.0;
+    const s0 = Math.sin(phi0), c0 = Math.cos(phi0);
+    const so0 = Math.sin(lam0), co0 = Math.cos(lam0);
+    const n0 = a / Math.sqrt(1.0 - e2 * s0 * s0);
+    const x0 = (n0 + alt0) * c0 * co0;
+    const y0 = (n0 + alt0) * c0 * so0;
+    const z0 = (n0 * (1.0 - e2) + alt0) * s0;
+
+    const phi = latDeg * (Math.PI / 180.0);
+    const lam = lonDeg * (Math.PI / 180.0);
+    const s = Math.sin(phi), c = Math.cos(phi);
+    const so = Math.sin(lam), co = Math.cos(lam);
+    const nn = a / Math.sqrt(1.0 - e2 * s * s);
+    const x = (nn + zMsl) * c * co;
+    const y = (nn + zMsl) * c * so;
+    const z = (nn * (1.0 - e2) + zMsl) * s;
+
+    const dx = x - x0, dy = y - y0, dz = z - z0;
+    const e = -so0 * dx + co0 * dy;
+    const n = -s0 * co0 * dx - s0 * so0 * dy + c0 * dz;
+    return [e, n];
+  }
+
+  getCurrentViewParams() {
+    if (!this.meta) return null;
+    const geo = this.enuToGeodetic(this.camPos[0], this.camPos[1], this.camPos[2]);
+    const curLat = geo.lat;
+    const curLon = geo.lon;
     const curAlt = Math.round(this.camPos[2]);
 
     const azDeg = (((this.azimuth * 180.0 / Math.PI) % 360) + 360) % 360;
@@ -1580,6 +1622,112 @@ class GPUViewer {
     return Math.round(r / 1000);
   }
 
+  maybeAutoRecenter(now) {
+    if (!this.autoStreamEnabled || this.isLoadingTerrain || this.isAutoRecentering || this.isDragging) return;
+    if (!this.meta || !this.meta.bounds || !this.meta.enu_origin) return;
+    if (now - this._lastAutoRecenterFailTime < 12000) return;
+    if (now - this._lastAutoRecenterDoneTime < 4500) return;
+    if (now - this._lastAutoRecenterCheckTime < 350) return;
+    this._lastAutoRecenterCheckTime = now;
+
+    const b = this.meta.bounds;
+    const farHalfM = 0.5 * Math.min(b.x1 - b.x0, b.y1 - b.y0);
+    if (!Number.isFinite(farHalfM) || farHalfM < 10000) return;
+
+    const farCx = 0.5 * (b.x0 + b.x1);
+    const farCy = 0.5 * (b.y0 + b.y1);
+    const camX = this.camPos[0];
+    const camY = this.camPos[1];
+    const distFromCenter = Math.hypot(camX - farCx, camY - farCy);
+    const distToWall = Math.min(camX - b.x0, b.x1 - camX, camY - b.y0, b.y1 - camY);
+
+    const needRecenter = distFromCenter > farHalfM * 0.42 || distToWall < farHalfM * 0.58;
+    const urgentRecenter = distFromCenter > farHalfM * 0.60 || distToWall < farHalfM * 0.40;
+    if (!needRecenter) return;
+
+    const stillMoving = (now - this._lastCamMoveTime) < 450;
+    if (stillMoving && !urgentRecenter) return;
+
+    // Gentle forward lead along travel direction so the refreshed box extends well ahead of the flight path
+    let targetE = camX;
+    let targetN = camY;
+    if (distFromCenter > 5000.0) {
+      const lead = Math.min(farHalfM * 0.16, 12000.0);
+      const dirX = (camX - farCx) / distFromCenter;
+      const dirY = (camY - farCy) / distFromCenter;
+      targetE = camX + dirX * lead;
+      targetN = camY + dirY * lead;
+    }
+
+    const targetGeo = this.enuToGeodetic(targetE, targetN, this.camPos[2]);
+    const radiusM = Math.round(this.meta.radius_m ?? farHalfM);
+    const haze = this.meta.shading && this.meta.shading.haze_density != null
+      ? Number(this.meta.shading.haze_density)
+      : null;
+
+    this.backgroundAutoRecenter(targetGeo.lat, targetGeo.lon, Math.round(this.camPos[2]), radiusM, haze);
+  }
+
+  async backgroundAutoRecenter(lat, lon, alt, radiusM, hazeDensity = null) {
+    if (this.isLoadingTerrain || this.isAutoRecentering || !this.meta) return;
+    const epoch = ++this._recenterEpoch;
+    this.isAutoRecentering = true;
+    const radiusKm = Math.round(Math.max(15000, Math.min(200000, radiusM || 75000)) / 1000);
+    this._autoRecenterStatusText = `⛰️ 背景擴展 ±${radiusKm}km 地形...`;
+    this.updateHUD();
+
+    try {
+      const useVt = Boolean(this.vt && this.vt.ready);
+      const payload = {
+        lat,
+        lon,
+        alt,
+        alt_mode: "msl",
+        radius_m: radiusM,
+        skip_detail_ortho: useVt,
+        background: true,
+      };
+      if (hazeDensity != null && !isNaN(hazeDensity)) {
+        payload.haze_density = Math.max(0.0, Number(hazeDensity));
+      }
+
+      const resp = await fetch("/api/gpu/recenter", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const newMeta = await resp.json();
+      if (newMeta.stale || epoch !== this._recenterEpoch || this.isLoadingTerrain || !this.meta) {
+        return;
+      }
+      if (payload.haze_density != null && newMeta.shading) {
+        newMeta.shading.haze_density = payload.haze_density;
+      }
+
+      // Download new global/near DEM + fallback ortho in background while 60 FPS flight continues uninterrupted
+      const assets = await this.fetchTerrainAssets(newMeta);
+      if (epoch !== this._recenterEpoch || this.isLoadingTerrain || !this.meta || !newMeta.enu_origin) {
+        return;
+      }
+
+      // Exact live camera handoff into the new ENU origin (sub-meter accuracy even if user kept flying!)
+      const liveGeo = this.enuToGeodetic(this.camPos[0], this.camPos[1], this.camPos[2]);
+      const [newE, newN] = this.geodeticToEnu(liveGeo.lat, liveGeo.lon, this.camPos[2], newMeta.enu_origin);
+      const nextCamPos = [newE, newN, this.camPos[2]];
+
+      this.commitTerrainAssets(newMeta, assets, nextCamPos);
+      this._lastAutoRecenterDoneTime = performance.now();
+    } catch (err) {
+      this._lastAutoRecenterFailTime = performance.now();
+      console.warn("Background auto-recenter failed (will retry later):", err);
+    } finally {
+      this.isAutoRecentering = false;
+      this._autoRecenterStatusText = "";
+      this.updateHUD();
+    }
+  }
+
   async recenterAtCurrentPosition() {
     const p = this.getCurrentViewParams();
     if (!p) return;
@@ -1591,20 +1739,25 @@ class GPUViewer {
 
   async recenterTerrain(lat, lon, alt, preserveFlightDelta = false, extraOpts = {}) {
     if (this.isLoadingTerrain) return;
+    const epoch = ++this._recenterEpoch;
     this.isLoadingTerrain = true;
+    this.isAutoRecentering = false;
+    this._autoRecenterStatusText = "";
     this.ensureGlExtensions();
     const startE = this.camPos[0];
     const startN = this.camPos[1];
     const reqRadiusM = extraOpts.radius_m != null && !isNaN(extraOpts.radius_m) ? Number(extraOpts.radius_m) : null;
-    const radiusKm = reqRadiusM != null ? Math.round(Math.max(15000, Math.min(150000, reqRadiusM)) / 1000) : this.getRadiusKm();
+    const radiusKm = reqRadiusM != null ? Math.round(Math.max(15000, Math.min(200000, reqRadiusM)) / 1000) : this.getRadiusKm();
     this.loadingBanner = `🔄 正在建置 ±${radiusKm}km 地形 (${lat.toFixed(4)}, ${lon.toFixed(4)})...`;
     this.updateHUD();
     try {
+      const useVt = Boolean(this.vt && this.vt.ready);
       const payload = {
         lat,
         lon,
         alt,
         alt_mode: extraOpts.altMode || "msl",
+        skip_detail_ortho: useVt,
       };
       if (reqRadiusM != null) payload.radius_m = reqRadiusM;
       if (extraOpts.haze_density != null && !isNaN(extraOpts.haze_density)) {
@@ -1620,6 +1773,7 @@ class GPUViewer {
         throw new Error(`HTTP ${resp.status}`);
       }
       const newMeta = await resp.json();
+      if (epoch !== this._recenterEpoch) return;
       if (payload.haze_density != null && newMeta.shading) {
         newMeta.shading.haze_density = payload.haze_density;
       }
@@ -1629,12 +1783,21 @@ class GPUViewer {
       // Download all new height & orthophoto assets BEFORE touching active scene state
       // so old terrain, camera position, and peak labels stay 100% aligned until atomic swap.
       const assets = await this.fetchTerrainAssets(newMeta);
+      if (epoch !== this._recenterEpoch) return;
       const resolvedAlt = Number.isFinite(newMeta.cam_z_enu) ? newMeta.cam_z_enu : alt;
-      const nextCamPos = preserveFlightDelta
-        ? [this.camPos[0] - startE, this.camPos[1] - startN, this.camPos[2]]
-        : [0.0, 0.0, resolvedAlt];
+      let nextCamPos;
+      if (preserveFlightDelta && this.meta && this.meta.enu_origin && newMeta.enu_origin) {
+        const liveGeo = this.enuToGeodetic(this.camPos[0], this.camPos[1], this.camPos[2]);
+        const [newE, newN] = this.geodeticToEnu(liveGeo.lat, liveGeo.lon, this.camPos[2], newMeta.enu_origin);
+        nextCamPos = [newE, newN, this.camPos[2]];
+      } else if (preserveFlightDelta) {
+        nextCamPos = [this.camPos[0] - startE, this.camPos[1] - startN, this.camPos[2]];
+      } else {
+        nextCamPos = [0.0, 0.0, resolvedAlt];
+      }
       this.isRunning = true;
       this.commitTerrainAssets(newMeta, assets, nextCamPos);
+      this._lastAutoRecenterDoneTime = performance.now();
     } catch (err) {
       alert(`置中更新地形失敗: ${err.message}`);
     } finally {
@@ -1693,7 +1856,7 @@ class GPUViewer {
     }
 
     const hasMaxDist = p.maxDist != null && p.maxDist !== "" && !isNaN(Number(p.maxDist));
-    const targetRadiusM = hasMaxDist ? Math.max(15000.0, Math.min(150000.0, Number(p.maxDist))) : null;
+    const targetRadiusM = hasMaxDist ? Math.max(15000.0, Math.min(200000.0, Number(p.maxDist))) : null;
     const altMode = p.altMode === "agl" ? "agl" : "msl";
 
     const cur = this.getCurrentViewParams();
@@ -1843,7 +2006,7 @@ class GPUViewer {
           return false;
         }
         const minS = Math.min(30.0, Math.max(18.0, t * 0.0008));
-        t += Math.max(minS, Math.min(180.0, clear / 2.2));
+        t += Math.max(minS, Math.min(320.0, clear / 2.2));
       } else {
         t += 120.0;
       }

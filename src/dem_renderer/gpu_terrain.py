@@ -15,7 +15,7 @@ from dem_renderer.geo.enu import LocalENU
 from dem_renderer.geo.grid_builder import _build_single_layer
 from dem_renderer.imagery import OrthophotoSource
 
-GPU_CACHE_VERSION = 2
+GPU_CACHE_VERSION = 3
 
 
 def _encode_north_up_jpeg(bottom_up_rgb: np.ndarray, quality: int = 90) -> bytes:
@@ -160,6 +160,8 @@ def build_gpu_terrain(
     fg_radius_m: Optional[float] = None,
     fg_tex_res_m: Optional[float] = None,
     min_cache_mtime: Optional[float] = None,
+    skip_detail_ortho: bool = False,
+    save_cache: bool = True,
 ) -> GPUTerrainPackage:
     """Build or load cached 3-level nested clipmap GPU terrain package."""
     gpu_cfg = getattr(registry, "gpu_terrain", None) or GPUTerrainConfig(radius_m=DEFAULT_DEM_RANGE_M)
@@ -213,6 +215,7 @@ def build_gpu_terrain(
         e_max=x1,
         n_max=y1,
         res_m=eff_res_m,
+        max_cells_per_axis=4096,
         ortho_source=ortho_source,
         tex_res_m=eff_tex_res_m,
         max_tex_cells_per_axis=4096,
@@ -226,7 +229,7 @@ def build_gpu_terrain(
     if tex is None:
         tex = np.full((grid.ny, grid.nx, 3), 128, dtype=np.uint8)
 
-    # Near layer: native 20m DEM + 6m/px high-res orthophoto (±12 km)
+    # Near layer: native 20m DEM (+ 6m/px high-res orthophoto when VT is not active)
     r_near = float(np.ceil(min(eff_near_radius_m, r * 0.5) / 120.0) * 120.0)
     nx0, ny0, nx1, ny1 = -r_near, -r_near, r_near, r_near
     grid_near = _build_single_layer(
@@ -237,12 +240,13 @@ def build_gpu_terrain(
         e_max=nx1,
         n_max=ny1,
         res_m=eff_near_res_m,
-        ortho_source=ortho_source,
+        max_cells_per_axis=4096,
+        ortho_source=None if skip_detail_ortho else ortho_source,
         tex_res_m=eff_near_tex_res_m,
         max_tex_cells_per_axis=4096,
     )
     near_h = grid_near.z_raw
-    near_tex = grid_near.rgb_texture
+    near_tex = None if skip_detail_ortho else grid_near.rgb_texture
     near_bounds = (
         float(nx0),
         float(ny0),
@@ -250,16 +254,19 @@ def build_gpu_terrain(
         float(ny0 + (grid_near.ny - 1) * grid_near.dy),
     )
 
-    # Foreground layer: 2.0m/px ultra-sharp orthophoto (±4 km = 8km x 8km)
-    r_fg = float(np.ceil(min(eff_fg_radius_m, r_near * 0.5) / 100.0) * 100.0)
-    fg_bounds, fg_tex = _sample_fg_orthophoto(
-        enu=enu,
-        ortho_source=ortho_source,
-        center_e=0.0,
-        center_n=0.0,
-        r_fg=r_fg,
-        fg_tex_res_m=eff_fg_tex_res_m,
-    )
+    # Foreground layer: 2.0m/px ultra-sharp orthophoto (skipped when WebGL 2.0 VT streams native tiles)
+    if skip_detail_ortho:
+        fg_bounds, fg_tex = None, None
+    else:
+        r_fg = float(np.ceil(min(eff_fg_radius_m, r_near * 0.5) / 100.0) * 100.0)
+        fg_bounds, fg_tex = _sample_fg_orthophoto(
+            enu=enu,
+            ortho_source=ortho_source,
+            center_e=0.0,
+            center_n=0.0,
+            r_fg=r_fg,
+            fg_tex_res_m=eff_fg_tex_res_m,
+        )
 
     shading_meta = {
         "haze_distance_m": float(render.get("haze_distance_m", 110000.0)),
@@ -303,7 +310,7 @@ def build_gpu_terrain(
         refraction_k=refraction_k,
     )
 
-    if cache_dir is not None and grid.sources_used:
+    if save_cache and cache_dir is not None and grid.sources_used:
         try:
             cache_path = cache_dir / f"{scene_id}.gpu_cache.npz"
             save_kw: Dict[str, Any] = {
@@ -348,7 +355,7 @@ def _load_cached_gpu_terrain(
         h = d["height"]
         t = d["texture"]
         b = d["bounds"]
-        if t.shape[0] > 4096 or t.shape[1] > 4096:
+        if h.shape[0] > 4096 or h.shape[1] > 4096 or t.shape[0] > 4096 or t.shape[1] > 4096:
             return None
         if expected_radius_m is not None:
             cached_r = abs(float(b[0]))

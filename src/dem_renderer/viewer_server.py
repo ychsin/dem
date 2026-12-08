@@ -14,7 +14,9 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urljoin, urlparse
+import urllib.error
+import urllib.request
 
 from dem_renderer.io_format import SceneBundle
 from dem_renderer.scene_manager import (
@@ -48,6 +50,87 @@ def _parse_auth_pair(raw: Optional[str]) -> Optional[tuple[str, str]]:
     if not u or not p:
         raise ValueError("Username and password must both be non-empty")
     return (u, p)
+
+
+_ALLOWED_GMAPS_HOSTS = {
+    "maps.app.goo.gl",
+    "goo.gl",
+    "google.com",
+    "www.google.com",
+    "maps.google.com",
+    "earth.google.com",
+    "google.com.tw",
+    "www.google.com.tw",
+    "maps.google.com.tw",
+    "google.co.jp",
+    "www.google.co.jp",
+    "maps.google.co.jp",
+}
+
+
+def _is_allowed_gmaps_url(raw_url: str) -> bool:
+    try:
+        p = urlparse(raw_url.strip())
+    except Exception:
+        return False
+    if p.scheme not in ("http", "https"):
+        return False
+    if p.username or p.password:
+        return False
+    host = (p.hostname or "").lower().rstrip(".")
+    if not host:
+        return False
+    return (
+        host in _ALLOWED_GMAPS_HOSTS
+        or host.endswith(".google.com")
+        or host.endswith(".google.com.tw")
+        or host.endswith(".google.co.jp")
+    )
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _resolve_google_maps_url(raw_url: str, max_hops: int = 5, timeout_s: float = 6.0) -> str:
+    """Safely follow redirects for allowlisted Google Maps/Earth URLs without SSRF."""
+    current = raw_url.strip()
+    if not _is_allowed_gmaps_url(current):
+        raise ValueError("Only Google Maps / Google Earth URLs are allowed")
+    # Fast-path: already contains camera/coordinate marker
+    if "/@" in current and "goo.gl" not in (urlparse(current).hostname or "").lower():
+        return current
+
+    opener = urllib.request.build_opener(_NoRedirectHandler)
+    headers = {"User-Agent": "Mozilla/5.0 (compatible; DEMViewer/1.0)"}
+    for _ in range(max_hops):
+        if not _is_allowed_gmaps_url(current):
+            raise ValueError("Redirect target left allowed Google domains")
+        loc: Optional[str] = None
+        for method in ("HEAD", "GET"):
+            req = urllib.request.Request(current, headers=headers, method=method)
+            try:
+                with opener.open(req, timeout=timeout_s) as resp:
+                    if 300 <= resp.status < 400 and resp.headers.get("Location"):
+                        loc = resp.headers["Location"]
+                    else:
+                        return resp.geturl() or current
+                    break
+            except urllib.error.HTTPError as err:
+                if 300 <= err.code < 400 and err.headers.get("Location"):
+                    loc = err.headers["Location"]
+                    break
+                if method == "HEAD" and err.code in (400, 403, 405, 501):
+                    continue
+                raise
+        if not loc:
+            return current
+        next_url = urljoin(current, loc)
+        if not _is_allowed_gmaps_url(next_url):
+            raise ValueError("Redirect target left allowed Google domains")
+        current = next_url
+    return current
 
 
 def _check_basic_auth(auth_header: Optional[str], expected: tuple[str, str]) -> bool:
@@ -188,6 +271,18 @@ def make_manager_handler(
                 except Exception:
                     return self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid lat/lon"})
                 return self._send_json(HTTPStatus.OK, {"water": manager.water_lookup.lookup(lat_q, lon_q, elev_q)})
+            if path == "/api/resolve_url":
+                qs = parse_qs(parsed.query)
+                raw_url = str(qs.get("url", [""])[0]).strip()
+                if not raw_url or len(raw_url) > 2048:
+                    return self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Missing or invalid url"})
+                try:
+                    resolved = _resolve_google_maps_url(raw_url)
+                except ValueError as exc:
+                    return self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                except Exception as exc:
+                    return self._send_json(HTTPStatus.BAD_GATEWAY, {"error": f"Failed to resolve URL: {exc}"})
+                return self._send_json(HTTPStatus.OK, {"resolved_url": resolved})
 
             active = manager.get_active()
             if path == "/api/info":
@@ -378,6 +473,8 @@ def make_manager_handler(
                 alt_mode = str(body.get("alt_mode", "msl"))
                 radius_m = float(body["radius_m"]) if body.get("radius_m") is not None else None
                 haze_density = float(body["haze_density"]) if body.get("haze_density") is not None else None
+                skip_detail_ortho = bool(body.get("skip_detail_ortho", False))
+                background = bool(body.get("background", False))
                 try:
                     pkg = manager.recenter_gpu_terrain(
                         lat=lat,
@@ -386,8 +483,12 @@ def make_manager_handler(
                         alt_mode=alt_mode,
                         radius_m=radius_m,
                         haze_density=haze_density,
+                        skip_detail_ortho=skip_detail_ortho,
+                        save_cache=not background,
                     )
                     if pkg is None:
+                        if background:
+                            return self._send_json(HTTPStatus.OK, {"stale": True}, extra_headers={"Cache-Control": "no-cache, no-store, must-revalidate"})
                         return self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "Failed to recenter GPU terrain"})
                     active = manager.get_active()
                     from dem_renderer.points import extract_gpu_terrain_points

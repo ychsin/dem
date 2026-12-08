@@ -66,10 +66,10 @@ Full-screen Quad (2 triangles, no 3D mesh)
   ```glsl
   float closeRate = max(0.35, u_slope_bound * length(rd.xy) - rd.z);
   float minStep   = min(35.0, max(2.5, t * u_min_step_factor));
-  float maxStep   = clamp(t * u_step_factor, 80.0, 1200.0);
+  float maxStep   = clamp(t * u_step_factor, 80.0, 1800.0);
   float stepSize  = clamp(hDiff / closeRate, minStep, maxStep);
   ```
-- High `maxStep` (`1200 m`) leaps across deep valleys to reach `80–150 km` peaks within `700–1100` steps; capped `minStep <= 35 m` prevents distant rays from tunneling past narrow sharp summits.
+- High `maxStep` (`1800 m`) leaps across deep valleys to reach `100–200 km` peaks within `700–1200` steps (paired with up to `4096×4096` far DEM); capped `minStep <= 35 m` prevents distant rays from tunneling past narrow sharp summits.
 
 ### 2.4 Binary Refinement & Silhouette Anti-Aliasing
 - **Hit refinement**: When `hDiff <= 0`, 8 bisection iterations on `[tPrev, t]` + linear interpolation narrow precision to `< 0.5 m`.
@@ -106,9 +106,10 @@ All decoded tile pixels live in VRAM via immutable `gl.texStorage3D`:
    - If no VT tile is resident, `sampleOrthoAt` seamlessly falls back to static `u_orthoMap` / `u_nearOrthoMap` / `u_fgOrthoMap`.
 
 ### 3.3 Occlusion-Aware Streaming & LRU Eviction (`tile_manager.js`)
-- Every `140 ms`, `update()` casts a `22 x 14` sparse grid of rays against CPU DEM (`sampleHeightAt`, up to `150 km`, 48 steps) so occluded valleys behind foreground ridges are skipped.
+- Every `140 ms`, `update()` casts a `22 x 14` sparse grid of rays against CPU DEM (`sampleHeightAt`, up to `260 km`, 96 steps) so occluded valleys behind foreground ridges are skipped while distant `100–200 km` peaks still trigger tile loads.
 - Registers `targetZ` (priority `hitT * centerBias`), 4-neighbors for `hitT < 16 km`, a single `targetZ - 2` preview ancestor only when `targetZ` is missing, plus a `3x3` `z=15` ring around camera for instant 360° panning.
 - **LRU (`_allocateSlot`)**: Protects tiles seen within last `8` updates or `2.5 s`; evicts max `ageSec * 4.0 + distKm * 1.5` and resets its `pageTableTex` cell to `65535`.
+- **Seamless Background Auto-Recenter**: When flying past 55% of the active terrain radius (`maybeAutoRecenter`), the viewer requests a non-blocking background recenter (`skip_detail_ortho=true`, `save_cache=false`, sequence-guarded via `_gpu_recenter_seq`) and hands off live camera pose via WGS84 `enuToGeodetic` / `geodeticToEnu` without freezing frames.
 
 ### 3.4 Peak Visibility (GPU LOS)
 - `isPointVisibleLOS` mirrors the raymarcher on CPU (`clear = pz - terrZ < -3.0 m` fails, stopping `max(80 m, 0.6% * dist)` before summit).
@@ -139,6 +140,6 @@ When modifying or porting this architecture, preserve these invariants:
 1. **Shader / CPU Zoom Formula Parity**: `sampleVirtualOrtho` (`gpu_viewer.js`) and `update()` (`tile_manager.js`) **must** compute `desiredZ` from the exact same `autoScale`-invariant `getVtPixelScale()` and `zoomBias`. Any mismatch causes the shader to request zoom levels that `tile_manager.js` never fetches.
 2. **Uniform Control Flow for `dFdx/dFdy`**: Never compute `dFdx`/`dFdy` inside a divergent `if (hit)` branch; compute derivatives unconditionally and clamp across depth discontinuities (`dTdx > dtThresh`) before passing to `textureGrad`.
 3. **Half-Texel Tile Border Clamping**: Always clamp `localUV` to `[0.5 / 256.0, 255.5 / 256.0]` inside `TEXTURE_2D_ARRAY` layers so linear/anisotropic filtering never bleeds across tile borders.
-4. **Long-Range Raymarch Budget vs. Tunneling**: Keep `maxStep` high (`~1200 m`) for valley traversal and `minStep` capped (`<= 35 m`) near ridges; scaling `minStep` linearly without a cap tunnels through sharp distant peaks (`> 60 km`).
+4. **Long-Range Raymarch Budget vs. Tunneling**: Keep `maxStep` high (`~1800 m`) for valley traversal and `minStep` capped (`<= 35 m`) near ridges; scaling `minStep` linearly without a cap tunnels through sharp distant peaks (`> 60 km`).
 5. **Edge Fade & Label Culling Sync**: Any change to `edgeFade` in `shadeTerrain()` must stay aligned with the `edgeDist` cutoff in `collectVisiblePoints()` so peak labels never float on sky-faded DEM borders.
 

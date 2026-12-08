@@ -144,11 +144,13 @@ Viewer 預設監聽 `0.0.0.0:8765` 以接受電腦與手機遠端瀏覽，支援
 ### 5. 🚀 WebGL 2.0 GPU 即時渲染模式（60 FPS 自由旋轉與漫遊飛行）
 
 Viewer 內建 **「🚀 GPU 3D 即時模式」**，點選上方工具列按鈕即可一鍵啟動：
-- **免建模高度場光線步進（Heightfield Raymarching）**：在使用者瀏覽器 WebGL 2.0 Fragment Shader 中即時執行具備地球曲率＋大氣折光修正、自適應 Lipschitz 步長（遠距 80～150 km 山頭精準繪製不穿透）、8 次二分交點細化與 1-pixel 稜線輪廓抗鋸齒（AA）的光線步進渲染。
+- **免建模高度場光線步進（Heightfield Raymarching）**：在使用者瀏覽器 WebGL 2.0 Fragment Shader 中即時執行具備地球曲率＋大氣折光修正、遠景最高 `4096×4096` 高解析 DEM（支援至 `±200 km` 超遠視距，如雪山望玉山 105 km）、自適應 Lipschitz 步長（遠距山頭精準繪製不穿透）、8 次二分交點細化與 1-pixel 稜線輪廓抗鋸齒（AA）的光線步進渲染。
+- **無縫背景自動擴展地形**：自由飛行接近當前地形半徑邊緣時，背景靜默以目前位置重建遠／近景 DEM 並以 WGS84 精確座標交接，全程不中斷操作與畫面。
 - **原生 XYZ 多層級虛擬貼圖（Virtual Texturing，`z=11..17`）**：
   - 採固定顯存 `TEXTURE_2D_ARRAY` 圖磚池（預設 `1024` 層，約 `345 MiB` VRAM）搭配 `R16UI` 多層級頁表與年齡＋距離 LRU 淘汰，零 JS 解碼殘留。
-  - 透過 CPU 稀疏遮蔽探測光線僅抓取「視野內未被前山擋住」的圖磚，支援即時切換航照來源（`Esri` / `Auto` / `NLSC` / `GSI`），相關參數（`vt_max_layers`、`vt_max_zoom`、`vt_zoom_bias`、`vt_max_concurrent`、`vt_default_source`）皆可於 `config/dem_sources.yaml` 調整。
-- **統一相機狀態與 WYSIWYG 安全框**：
+  - 透過 CPU 稀疏遮蔽探測光線僅抓取「視野內未被前山擋住」的圖磚（最遠覆蓋 `260 km`），支援即時切換航照來源（`Esri` / `Auto` / `NLSC` / `GSI`），相關參數（`vt_max_layers`、`vt_max_zoom`、`vt_zoom_bias`、`vt_max_concurrent`、`vt_default_source`）皆可於 `config/dem_sources.yaml` 調整。
+- **統一相機狀態、WYSIWYG 安全框與 Google Maps 視角雙向互通**：
+  - **Google Maps / Google Earth 網址自動匯入**：支援直接貼上 Google Maps 3D 衛星（`@lat,lon,a,y,h,t`）、街景（`3a`）、Google Earth Web 3D（`a,d,y,h,t`）、2D 地圖連結、手機分享短網址（`maps.app.goo.gl`）或純經緯度，自動換算座標／AGL 高度／方位角／仰角／HFOV 並飛至該視角；右上角 `🗺️` 按鈕亦可一鍵以目前 3D 視角開啟 Google Maps 3D。
   - **滑鼠拖曳 / 手機觸控**：0 毫秒無延遲自由環視 360° 方位角與仰角。
   - **滾輪 / 雙指縮放**：即時平滑縮放視野範圍（HFov 10° ~ 115°）。
   - **鍵盤 WASD / 方向鍵**：自由飛行移動（W/S 前進後退、A/D 左右平移、Q/E 上升下降、Shift 4倍加速）。
